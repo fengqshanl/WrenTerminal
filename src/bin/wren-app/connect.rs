@@ -34,6 +34,10 @@ pub struct SshForm {
     pub port: String,
     pub identity_file: String,
     pub poll_status: bool,
+    /// 跳板机，形如 `user@jump.example.com`（对应 `ssh -J`）。
+    pub proxy_jump: String,
+    /// 保活间隔（秒），留空用默认 30。
+    pub keepalive_secs: String,
 }
 
 impl Default for SshForm {
@@ -45,6 +49,8 @@ impl Default for SshForm {
             port: "22".into(),
             identity_file: String::new(),
             poll_status: true,
+            proxy_jump: String::new(),
+            keepalive_secs: String::new(),
         }
     }
 }
@@ -58,6 +64,12 @@ impl SshForm {
             port: p.port.to_string(),
             identity_file: p.identity_file.clone(),
             poll_status: p.poll_status,
+            proxy_jump: p.proxy_jump.clone(),
+            keepalive_secs: if p.keepalive_secs == 0 {
+                String::new()
+            } else {
+                p.keepalive_secs.to_string()
+            },
         }
     }
 
@@ -71,6 +83,15 @@ impl SshForm {
         } else {
             validate_port(&self.port)?
         };
+        // 保活间隔留空表示沿用默认；填了就必须是合理数字，避免 ssh 直接报错退出。
+        let keepalive_secs = match self.keepalive_secs.trim() {
+            "" => 0,
+            text => text
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=3600).contains(s))
+                .ok_or_else(|| "保活间隔必须是 1-3600 之间的秒数".to_string())?,
+        };
         Ok(SshProfile {
             id,
             name: self.name.trim().to_string(),
@@ -79,6 +100,9 @@ impl SshForm {
             port,
             identity_file: self.identity_file.trim().to_string(),
             poll_status: self.poll_status,
+            proxy_jump: self.proxy_jump.trim().to_string(),
+            keepalive_secs,
+            connect_timeout_secs: 0,
         })
     }
 }
@@ -488,6 +512,22 @@ fn ssh_form(app: &mut WrenApp, ui: &mut egui::Ui) {
                 );
                 ui.end_row();
 
+                ui.label("跳板机");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.proxy_jump)
+                        .hint_text("可选，如 user@jump.example.com（ssh -J）")
+                        .desired_width(360.0),
+                );
+                ui.end_row();
+
+                ui.label("保活间隔");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.keepalive_secs)
+                        .hint_text("秒，留空默认 30")
+                        .desired_width(90.0),
+                );
+                ui.end_row();
+
                 ui.label("");
                 ui.checkbox(
                     &mut form.poll_status,
@@ -562,9 +602,35 @@ mod tests {
             port: 2202,
             identity_file: "id_ed25519".into(),
             poll_status: false,
+            ..Default::default()
         };
         let form = SshForm::from_profile(&profile);
         let back = form.to_profile(3).unwrap();
         assert_eq!(back, profile);
+    }
+
+    #[test]
+    fn jump_host_and_keepalive_roundtrip() {
+        let mut profile = SshProfile {
+            id: 5,
+            host: "10.0.0.9".into(),
+            ..Default::default()
+        };
+        let mut form = SshForm::from_profile(&profile);
+        assert_eq!(form.keepalive_secs, "", "默认 0 应显示为空");
+        form.proxy_jump = "  ops@jump.example.com:2222 ".into();
+        form.keepalive_secs = "15".into();
+        let back = form.to_profile(5).unwrap();
+        assert_eq!(back.proxy_jump, "ops@jump.example.com:2222");
+        assert_eq!(back.keepalive_secs, 15);
+
+        // 非法保活间隔必须被拒绝，避免 ssh 因参数错误直接退出。
+        form.keepalive_secs = "0".into();
+        assert!(form.to_profile(5).is_err());
+        form.keepalive_secs = "abc".into();
+        assert!(form.to_profile(5).is_err());
+
+        profile.keepalive_secs = 45;
+        assert_eq!(SshForm::from_profile(&profile).keepalive_secs, "45");
     }
 }

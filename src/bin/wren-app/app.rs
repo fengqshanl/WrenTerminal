@@ -35,9 +35,51 @@ pub struct WrenApp {
     pub toast: Option<(String, Instant)>,
     /// 上一帧 UI 代码发生 panic 时的错误摘要，用于在顶部显示恢复横幅。
     pub crash_notice: Option<String>,
+
+    // ---- 终端内查找（Ctrl+F）----
+    /// 查找栏是否显示。
+    pub find_open: bool,
+    /// 当前查找关键词。
+    pub find_query: String,
+    /// 是否区分大小写。
+    pub find_case_sensitive: bool,
+    /// 每个标签的查找命中数量与当前定位（简单实现：只统计当前标签）。
+    pub find_hits: usize,
+    /// 当前定位到第几个命中（1-based，0 表示未定位）。
+    pub find_current: usize,
+    /// 上一次查找使用的 (关键词, 区分大小写)，用于判断缓存是否还有效。
+    pub find_cache_key: Option<(String, bool)>,
+    /// 缓存的命中区域。每帧重算全量命中会拖垮帧率，因此只在关键词变化时刷新。
+    pub find_cache: Vec<alacritty_terminal::selection::SelectionRange>,
+    /// 打开查找栏时请求一次输入框焦点；之后不再抢焦点，否则按钮点不动。
+    pub find_focus_pending: bool,
+
+    // ---- 设置面板（Ctrl+,）----
+    pub settings_open: bool,
+
+    // ---- 标签重命名（F2）----
+    /// 正在重命名的标签索引；None 表示未在编辑。
+    pub renaming: Option<usize>,
+    /// 重命名输入框的临时内容。
+    pub rename_buffer: String,
+
+    // ---- 左右分屏 ----
+    /// 右侧栏显示的会话 backend_id；None 表示未分屏。
+    ///
+    /// 这里存 backend_id 而不是标签索引：标签可以拖动、关闭，
+    /// 存索引会在变动后指到别的会话上。
+    pub split_backend: Option<u64>,
+    /// 焦点是否在右栏（否则在左栏）。
+    ///
+    /// 两栏各自都是一个完整终端，同一时刻只能有一个接收键盘输入，
+    /// 否则一次按键会被两个会话各执行一遍。
+    pub split_focus_right: bool,
+
     last_window_size: [f32; 2],
     last_save: Instant,
     top_applied: bool,
+    /// 正在按配置恢复标签。期间不做持久化，避免把「恢复了一半」的列表写回磁盘。
+    restoring: bool,
 }
 
 impl WrenApp {
@@ -45,6 +87,7 @@ impl WrenApp {
         crate::ui::apply_style(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let initial_size = cfg.window_size.unwrap_or([1280.0, 820.0]);
+        let term_theme = crate::ui::terminal_theme_named(&cfg.theme);
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             cfg,
@@ -55,7 +98,7 @@ impl WrenApp {
             rx,
             focus_terminal: true,
             details_open: false,
-            term_theme: crate::ui::terminal_theme(),
+            term_theme,
             connect_open: false,
             connect_tab: ConnectTab::Wsl,
             wsl_state: WslState::Idle,
@@ -66,12 +109,34 @@ impl WrenApp {
             editing_profile: None,
             toast: None,
             crash_notice: None,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_hits: 0,
+            find_current: 0,
+            find_cache_key: None,
+            find_cache: Vec::new(),
+            find_focus_pending: false,
+            settings_open: false,
+            renaming: None,
+            rename_buffer: String::new(),
+            split_backend: None,
+            split_focus_right: false,
             last_window_size: initial_size,
             last_save: Instant::now(),
             top_applied: false,
+            restoring: false,
         };
         app.details_open = app.cfg.details_open;
-        app.open_session(SessionKind::Local);
+        // 上次关闭时的标签：开启 restore_tabs 才自动重建，否则只开一个本地终端。
+        // 自动恢复 SSH 意味着可能触发登录，所以默认关闭，由用户在设置里主动开启。
+        if app.cfg.restore_tabs && !app.cfg.last_sessions.is_empty() {
+            app.restoring = true;
+            app.restore_sessions();
+            app.restoring = false;
+        } else {
+            app.open_session(SessionKind::Local);
+        }
         app
     }
 
@@ -93,7 +158,7 @@ impl WrenApp {
         }
         let id = self.next_backend_id;
         self.next_backend_id = self.next_backend_id.saturating_add(1);
-        let session = Session::spawn(id, kind, &self.ctx, self.tx.clone());
+        let session = Session::spawn_with(id, kind, &self.ctx, self.tx.clone(), &self.cfg);
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
         self.connect_open = false;
@@ -115,6 +180,11 @@ impl WrenApp {
         } else if self.active >= self.sessions.len() {
             self.active = self.sessions.len() - 1;
         }
+        self.normalize_split();
+        // 关标签后立刻落盘，否则崩溃/断电会恢复出已关闭的标签。
+        if !self.restoring {
+            self.persist_now();
+        }
     }
 
     pub fn restart_session(&mut self, idx: usize) {
@@ -124,16 +194,278 @@ impl WrenApp {
         let kind = old.kind.clone();
         let id = self.next_backend_id;
         self.next_backend_id = self.next_backend_id.saturating_add(1);
-        let session = Session::spawn(id, kind, &self.ctx, self.tx.clone());
+        let session = Session::spawn_with(id, kind, &self.ctx, self.tx.clone(), &self.cfg);
         let failed = session.state == SessionState::Failed;
+        // 重启会换掉 backend_id；如果该标签正在右栏分屏，分屏目标要跟着换过去，
+        // 否则 normalize_split 会认为目标已消失而直接退出分屏。
+        let was_split = self.is_split_target(idx);
         self.sessions[idx] = session;
-        self.active = idx;
-        self.focus_terminal = true;
+        if was_split {
+            // 重启的是右栏会话：只需把分屏目标换成新 id，左栏与焦点都不要动，
+            // 否则 active 会被设成同一会话，左右两栏变成镜像而被 normalize_split 取消。
+            self.split_backend = Some(id);
+            self.focus_terminal = true;
+        } else {
+            self.active = idx;
+            self.focus_terminal = true;
+        }
         self.toast(if failed {
             "重新启动失败".into()
         } else {
             "会话已重新启动".into()
         });
+    }
+
+    // ---- 左右分屏 ----
+
+    /// 当前接收键盘输入的会话索引。
+    ///
+    /// 未分屏时就是活动标签；分屏时跟着焦点走，
+    /// 让查找、字号等操作作用在用户正在输入的那一栏上。
+    pub fn focused_index(&self) -> Option<usize> {
+        if self.split_focus_right {
+            if let Some(i) = self.split_index() {
+                return Some(i);
+            }
+        }
+        self.active_index()
+    }
+
+    /// 右栏当前对应的标签索引（按 backend_id 反查）。
+    ///
+    /// 会话被关闭后会自动返回 None，界面也会随之退出分屏状态。
+    pub fn split_index(&self) -> Option<usize> {
+        let id = self.split_backend?;
+        self.sessions.iter().position(|s| s.backend_id == id)
+    }
+
+    /// 指定标签是否正显示在右栏。
+    pub fn is_split_target(&self, idx: usize) -> bool {
+        self.sessions
+            .get(idx)
+            .map(|s| Some(s.backend_id) == self.split_backend)
+            .unwrap_or(false)
+    }
+
+    /// 把某个标签分屏到右栏；未指定时用「当前不显示在左栏的第一个标签」。
+    ///
+    /// 只有一个标签时分屏没有意义，直接给出提示而不是开出一个重复的镜像。
+    pub fn open_split(&mut self, idx: Option<usize>) {
+        let target = match idx {
+            Some(i) if i < self.sessions.len() => Some(i),
+            _ => {
+                let active = self.active_index();
+                (0..self.sessions.len()).find(|i| Some(*i) != active)
+            }
+        };
+        let Some(i) = target else {
+            self.toast("需要至少两个标签才能分屏".into());
+            return;
+        };
+        if self.is_split_target(i) {
+            self.toast("该标签已在右侧分屏中".into());
+            return;
+        }
+        self.split_backend = Some(self.sessions[i].backend_id);
+        // 分屏后把焦点交给右栏，用户按 Ctrl+Shift+E 之后可以直接继续输入。
+        self.split_focus_right = true;
+        self.focus_terminal = true;
+    }
+
+    /// 退出分屏。右栏会话本身不会被关闭。
+    pub fn close_split(&mut self) {
+        self.split_backend = None;
+        self.split_focus_right = false;
+        self.focus_terminal = true;
+    }
+
+    /// 在左右两栏之间切换键盘焦点。
+    pub fn toggle_split_focus(&mut self) {
+        if self.split_backend.is_none() {
+            return;
+        }
+        self.split_focus_right = !self.split_focus_right;
+        self.focus_terminal = true;
+    }
+
+    /// 选择标签。若该标签正显示在右栏，则只切换焦点，不再重复显示。
+    pub fn select_tab(&mut self, idx: usize) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        if self.is_split_target(idx) {
+            self.split_focus_right = true;
+            self.focus_terminal = true;
+            return;
+        }
+        self.active = idx;
+        self.split_focus_right = false;
+        self.focus_terminal = true;
+    }
+
+    /// 会话被关闭/移动后修正分屏状态。
+    pub fn normalize_split(&mut self) {
+        if let Some(id) = self.split_backend {
+            if !self.sessions.iter().any(|s| s.backend_id == id) {
+                self.split_backend = None;
+                self.split_focus_right = false;
+            }
+        }
+        // 右栏目标和左栏是同一个会话时，分屏等于镜像，直接退出。
+        if let Some(i) = self.split_index() {
+            if Some(i) == self.active_index() {
+                self.split_backend = None;
+                self.split_focus_right = false;
+            }
+        }
+    }
+
+    /// 开始重命名指定标签；idx 为 None 时取当前活动标签。
+    ///
+    /// 重命名只影响显示名，不改变会话类型，也不会重连。
+    pub fn begin_rename_at(&mut self, idx: Option<usize>) {
+        let Some(i) = idx.or_else(|| self.focused_index()) else {
+            return;
+        };
+        let Some(s) = self.sessions.get(i) else {
+            return;
+        };
+        self.renaming = Some(i);
+        self.rename_buffer = s.title();
+        self.focus_terminal = false;
+    }
+
+    /// 开始重命名当前标签（F2）。
+    pub fn begin_rename(&mut self) {
+        self.begin_rename_at(None);
+    }
+
+    /// 提交重命名：空字符串表示恢复自动标题。
+    pub fn commit_rename(&mut self) {
+        let Some(i) = self.renaming.take() else {
+            return;
+        };
+        if let Some(s) = self.sessions.get_mut(i) {
+            let name = self.rename_buffer.trim().to_string();
+            let unchanged = name == s.kind.title();
+            s.custom_title = if name.is_empty() || unchanged {
+                None
+            } else {
+                Some(name)
+            };
+        }
+        self.focus_terminal = true;
+    }
+
+    /// 放弃重命名。
+    pub fn cancel_rename(&mut self) {
+        self.renaming = None;
+        self.rename_buffer.clear();
+        self.focus_terminal = true;
+    }
+
+    /// 切换终端配色方案，并立即落盘。
+    pub fn set_theme(&mut self, name: &str) {
+        self.cfg.theme = name.to_string();
+        self.term_theme = crate::ui::terminal_theme_named(name);
+        self.cfg.save();
+    }
+
+    /// 设置面板改变回滚行数后调用：新值对已存在的会话不生效，
+    /// 由用户重开会话或重启应用生效（终端库不支持在线调整历史容量）。
+    pub fn note_scrollback_change(&mut self) {
+        self.cfg.save();
+    }
+
+    /// 把标签在列表中前后移动（右键菜单 / 拖动排序用）。
+    pub fn move_session(&mut self, from: usize, to: usize) {
+        if from >= self.sessions.len() || to >= self.sessions.len() || from == to {
+            return;
+        }
+        let session = self.sessions.remove(from);
+        self.sessions.insert(to, session);
+        // 让活动标签跟着它移动后的位置走。
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && to >= self.active {
+            self.active -= 1;
+        } else if from > self.active && to <= self.active {
+            self.active += 1;
+        }
+        // 分屏按 backend_id 跟踪，移动标签不会改变它；但左右栏撞到同一个会话时退出。
+        self.normalize_split();
+    }
+
+    /// 由配置生成「上次打开的标签」描述，用于恢复会话。
+    fn session_specs(&self) -> Vec<config::SessionSpec> {
+        self.sessions
+            .iter()
+            .map(|s| match &s.kind {
+                SessionKind::Local => config::SessionSpec {
+                    kind: "local".into(),
+                    target: String::new(),
+                },
+                SessionKind::Wsl { distro } => config::SessionSpec {
+                    kind: "wsl".into(),
+                    target: distro.clone().unwrap_or_default(),
+                },
+                SessionKind::Ssh { profile } => config::SessionSpec {
+                    kind: "ssh".into(),
+                    target: profile.id.to_string(),
+                },
+            })
+            .collect()
+    }
+
+    /// 按持久化的描述重建标签。找不到对应 SSH 配置时跳过，不阻塞启动。
+    fn restore_sessions(&mut self) {
+        let specs = std::mem::take(&mut self.cfg.last_sessions);
+        for spec in specs {
+            match spec.kind.as_str() {
+                "local" => self.open_session(SessionKind::Local),
+                "wsl" => self.open_session(SessionKind::Wsl {
+                    distro: if spec.target.trim().is_empty() {
+                        None
+                    } else {
+                        Some(spec.target.clone())
+                    },
+                }),
+                "ssh" => {
+                    let id = spec.target.trim().parse::<u64>().ok();
+                    let profile = id.and_then(|id| {
+                        self.cfg.ssh_profiles.iter().find(|p| p.id == id).cloned()
+                    });
+                    match profile {
+                        Some(p) => self.open_session(SessionKind::Ssh { profile: p }),
+                        None => crate::config::log(&format!(
+                            "恢复会话时找不到 SSH 配置 id={}，已跳过",
+                            spec.target
+                        )),
+                    }
+                }
+                other => crate::config::log(&format!("未知的会话类型 {other}，已跳过")),
+            }
+        }
+        // 全部恢复失败时至少留一个本地标签，否则窗口会是空白。
+        if self.sessions.is_empty() {
+            self.open_session(SessionKind::Local);
+        }
+    }
+
+    /// 关闭除 `keep` 之外的所有标签。`keep` 越界时退化为关闭全部。
+    pub fn close_other_sessions(&mut self, keep: usize) {
+        if keep >= self.sessions.len() {
+            return;
+        }
+        let kept = self.sessions.remove(keep);
+        self.sessions.clear();
+        self.sessions.push(kept);
+        self.active = 0;
+        self.focus_terminal = true;
+        self.normalize_split();
+        if !self.restoring {
+            self.persist_now();
+        }
     }
 
     pub fn cycle_tab(&mut self, delta: isize) {
@@ -151,10 +483,16 @@ impl WrenApp {
     }
 
     pub fn persist_now(&mut self) {
+        // 恢复会话过程中不写盘：此时 last_sessions 已被取出，写回会丢标签。
+        if self.restoring {
+            return;
+        }
         self.cfg.details_open = self.details_open;
         if self.last_window_size[0] > 100.0 && self.last_window_size[1] > 100.0 {
             self.cfg.window_size = Some(self.last_window_size);
         }
+        // 记录当前标签，供 restore_tabs 使用。
+        self.cfg.last_sessions = self.session_specs();
         self.cfg.save();
     }
 
@@ -176,8 +514,17 @@ impl WrenApp {
         }
     }
 
+    /// 调整字号，并在配置的上下限内夹紧。
+    /// 旧实现把 10.0..28.0 写死在这里，与 config.rs 里的 clamp 重复且容易不同步。
     pub fn adjust_font(&mut self, delta: f32) {
-        self.cfg.font_size = (self.cfg.font_size + delta).clamp(10.0, 28.0);
+        let (lo, hi) = (self.cfg.font_size_min, self.cfg.font_size_max);
+        self.cfg.font_size = (self.cfg.font_size + delta).clamp(lo, hi);
+        self.cfg.save();
+    }
+
+    /// 恢复默认字号。
+    pub fn reset_font(&mut self) {
+        self.cfg.font_size = 14.0f32.clamp(self.cfg.font_size_min, self.cfg.font_size_max);
         self.cfg.save();
     }
 
@@ -358,6 +705,14 @@ impl WrenApp {
         let mut toggle_details = false;
         let mut activate: Option<usize> = None;
         let mut font_delta = 0.0f32;
+        let mut font_reset = false;
+        // 新增快捷键：Ctrl+W 关闭标签、F2 重命名、Ctrl+, 打开设置、Ctrl+F 查找。
+        let mut open_settings = false;
+        let mut open_find = false;
+        let mut open_rename = false;
+        // 分屏：Ctrl+Shift+E 开关右栏，Ctrl+Shift+O 切换左右焦点。
+        let mut toggle_split = false;
+        let mut toggle_split_focus = false;
 
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T) {
@@ -368,6 +723,30 @@ impl WrenApp {
             }
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::W) {
                 close = true;
+            }
+            // Ctrl+W 也关闭当前标签（Windows 终端/VSCode 的通用习惯）。
+            if i.consume_key(Modifiers::CTRL, Key::W) {
+                close = true;
+            }
+            // Ctrl+F 打开终端内查找。
+            if i.consume_key(Modifiers::CTRL, Key::F) {
+                open_find = true;
+            }
+            // F2 重命名当前标签。
+            if i.consume_key(Modifiers::NONE, Key::F2) {
+                open_rename = true;
+            }
+            // Ctrl+, 打开设置面板。
+            if i.consume_key(Modifiers::CTRL, Key::Comma) {
+                open_settings = true;
+            }
+            // Ctrl+Shift+E 开关右侧分屏；Ctrl+Shift+O 在左右栏之间切换焦点。
+            // 不用 Ctrl+\ 是因为部分键盘布局下反斜杠需要 AltGr 才能打出。
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::E) {
+                toggle_split = true;
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::O) {
+                toggle_split_focus = true;
             }
             if i.consume_key(Modifiers::CTRL, Key::Tab) {
                 next = Some(1);
@@ -387,7 +766,8 @@ impl WrenApp {
                 font_delta = -1.0;
             }
             if i.consume_key(Modifiers::CTRL, Key::Num0) {
-                font_delta = 14.0 - self.cfg.font_size;
+                // 复位到默认字号（由 reset_font 统一处理上下限）。
+                font_reset = true;
             }
             for n in 1..=9usize {
                 let key = match n {
@@ -414,7 +794,8 @@ impl WrenApp {
             self.open_connect();
         }
         if close {
-            if let Some(idx) = self.active_index() {
+            // 分屏时关闭的应该是「正在输入的那一栏」，而不是固定的左栏。
+            if let Some(idx) = self.focused_index() {
                 self.close_session(idx);
             }
         }
@@ -428,12 +809,46 @@ impl WrenApp {
         }
         if let Some(idx) = activate {
             if idx < self.sessions.len() {
-                self.active = idx;
-                self.focus_terminal = true;
+                self.select_tab(idx);
             }
         }
         if font_delta.abs() > f32::EPSILON {
             self.adjust_font(font_delta);
+        }
+        if font_reset {
+            self.reset_font();
+        }
+        if open_find {
+            // 再按一次 Ctrl+F 视为关闭查找栏（与 VS Code 一致）。
+            self.find_open = !self.find_open;
+            self.find_query.clear();
+            self.find_current = 0;
+            self.find_cache_key = None;
+            self.find_cache.clear();
+            self.find_focus_pending = self.find_open;
+            if !self.find_open {
+                if let Some(i) = self.active_index() {
+                    if let Some(b) = self.sessions[i].backend.as_mut() {
+                        b.clear_search_hit();
+                    }
+                }
+            }
+        }
+        if open_rename {
+            self.begin_rename();
+        }
+        if open_settings {
+            self.settings_open = true;
+        }
+        if toggle_split {
+            if self.split_backend.is_some() {
+                self.close_split();
+            } else {
+                self.open_split(None);
+            }
+        }
+        if toggle_split_focus {
+            self.toggle_split_focus();
         }
     }
 }
@@ -527,6 +942,8 @@ impl WrenApp {
 
         crate::ui::status_bar(self, ctx);
         crate::ui::tab_bar(self, ctx);
+        // 查找栏是底部面板，必须在 CentralPanel 之前声明才不会被终端盖住。
+        crate::ui::find_bar(self, ctx);
         if self.details_open {
             crate::ui::details_panel(self, ctx);
         }
@@ -539,6 +956,8 @@ impl WrenApp {
         if self.connect_open {
             crate::connect::connect_window(self, ctx);
         }
+        // 设置面板浮在最上层。
+        crate::ui::settings_window(self, ctx);
 
         if let Some((msg, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(3) {
@@ -584,4 +1003,141 @@ pub fn validate_port(text: &str) -> Result<u16, String> {
 /// 让日志中出现的 SSH 配置不包含敏感信息（当前没有密码字段，仅保留占位函数）。
 pub fn log_connecting(profile: &SshProfile) {
     config::log(&format!("连接 SSH: {}", profile.target()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个不启动任何进程的会话，只用于验证标签/分屏的索引运算。
+    fn fake_session(backend_id: u64) -> Session {
+        Session {
+            backend_id,
+            kind: SessionKind::Local,
+            backend: None,
+            state: SessionState::Running,
+            spawn_error: None,
+            stats: None,
+            term_title: None,
+            custom_title: None,
+        }
+    }
+
+    /// 无法构造完整 WrenApp（需要 egui 上下文与 PTY），
+    /// 因此这里复刻分屏相关的字段运算，验证「按 backend_id 跟踪」的核心不变式。
+    struct SplitModel {
+        ids: Vec<u64>,
+        active: usize,
+        split: Option<u64>,
+    }
+
+    impl SplitModel {
+        fn split_index(&self) -> Option<usize> {
+            let id = self.split?;
+            self.ids.iter().position(|x| *x == id)
+        }
+        fn is_split_target(&self, idx: usize) -> bool {
+            self.ids.get(idx).map(|x| Some(*x) == self.split).unwrap_or(false)
+        }
+        fn normalize_split(&mut self) {
+            if let Some(id) = self.split {
+                if !self.ids.contains(&id) {
+                    self.split = None;
+                }
+            }
+            if let Some(i) = self.split_index() {
+                if i == self.active {
+                    self.split = None;
+                }
+            }
+        }
+        /// 与 `close_session` 相同的索引修正逻辑。
+        fn close(&mut self, idx: usize) {
+            self.ids.remove(idx);
+            if self.ids.is_empty() {
+                self.active = 0;
+            } else if idx < self.active {
+                self.active -= 1;
+            } else if self.active >= self.ids.len() {
+                self.active = self.ids.len() - 1;
+            }
+            self.normalize_split();
+        }
+        /// 与 `move_session` 相同的索引修正逻辑。
+        fn move_to(&mut self, from: usize, to: usize) {
+            if from == to || from >= self.ids.len() || to >= self.ids.len() {
+                return;
+            }
+            let id = self.ids.remove(from);
+            self.ids.insert(to, id);
+            if self.active == from {
+                self.active = to;
+            } else if from < self.active && to >= self.active {
+                self.active -= 1;
+            } else if from > self.active && to <= self.active {
+                self.active += 1;
+            }
+            self.normalize_split();
+        }
+    }
+
+    #[test]
+    fn split_follows_backend_id_across_tab_move() {
+        let mut m = SplitModel {
+            ids: vec![1, 2, 3],
+            active: 0,
+            split: Some(3),
+        };
+        assert_eq!(m.split_index(), Some(2));
+        // 把右栏所在标签从末尾拖到最前：索引变了，但分屏仍然指着同一个会话。
+        m.move_to(2, 0);
+        assert_eq!(m.ids, vec![3, 1, 2]);
+        assert_eq!(m.split_index(), Some(0));
+        assert!(m.is_split_target(0));
+        assert!(!m.is_split_target(2));
+    }
+
+    #[test]
+    fn closing_split_target_exits_split() {
+        let mut m = SplitModel {
+            ids: vec![1, 2],
+            active: 0,
+            split: Some(2),
+        };
+        m.close(1);
+        assert_eq!(m.split, None, "右栏会话被关闭后分屏状态必须清空");
+        assert_eq!(m.active, 0);
+    }
+
+    #[test]
+    fn split_onto_active_tab_is_rejected() {
+        let mut m = SplitModel {
+            ids: vec![1, 2],
+            active: 0,
+            split: Some(1),
+        };
+        m.normalize_split();
+        assert_eq!(m.split, None, "左右两栏指向同一会话等于镜像，应退出分屏");
+    }
+
+    #[test]
+    fn closing_other_tab_keeps_split_alive() {
+        let mut m = SplitModel {
+            ids: vec![1, 2, 3],
+            active: 0,
+            split: Some(3),
+        };
+        // 关掉既不是左栏也不是右栏的那个标签。
+        m.close(1);
+        assert_eq!(m.ids, vec![1, 3]);
+        assert_eq!(m.split, Some(3));
+        assert_eq!(m.split_index(), Some(1));
+    }
+
+    #[test]
+    fn fake_session_helper_is_consistent() {
+        let s = fake_session(7);
+        assert_eq!(s.backend_id, 7);
+        assert!(s.backend.is_none());
+    }
 }

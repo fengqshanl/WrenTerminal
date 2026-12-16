@@ -41,6 +41,10 @@ pub enum BackendCommand {
     SelectUpdate(f32, f32),
     ProcessLink(LinkAction, Point),
     MouseReport(MouseButton, Modifiers, Point, bool),
+    /// 把视图滚动到指定的绝对行（负数表示历史区），用于查找命中定位。
+    ScrollToLine(i32),
+    /// 选中一段区域（查找命中项高亮）。
+    SelectRange(Point, Point),
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +172,11 @@ impl TerminalBackend {
             working_directory: settings.working_directory,
             ..tty::Options::default()
         };
-        let config = term::Config::default();
+        let config = term::Config {
+            // 回滚行数来自配置；原先用 default() 固定 10000 行，用户无法调整。
+            scrolling_history: settings.scrolling_history,
+            ..term::Config::default()
+        };
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
         let (event_sender, event_receiver) = mpsc::channel();
@@ -177,6 +185,7 @@ impl TerminalBackend {
         let initial_content = RenderableContent {
             grid: term.grid().clone(),
             selectable_range: None,
+            search_hit: None,
             terminal_mode: *term.mode(),
             terminal_size,
             cursor: term.grid_mut().cursor_cell().clone(),
@@ -268,6 +277,26 @@ impl TerminalBackend {
             BackendCommand::MouseReport(button, modifiers, point, pressed) => {
                 self.process_mouse_report(button, modifiers, point, pressed);
             },
+            BackendCommand::ScrollToLine(line) => {
+                // display_offset 是「向上回滚的行数」，line 是负数的历史行号，
+                // 两者互为相反数。夹紧交给 scroll_display。
+                let target = (-line).max(0);
+                term.grid_mut().scroll_display(Scroll::Top);
+                // 先到底部再上滚到目标行，避免中间态越界。
+                term.grid_mut().scroll_display(Scroll::Bottom);
+                term.grid_mut().scroll_display(Scroll::Delta(target));
+            },
+            BackendCommand::SelectRange(start, end) => {
+                // 查找命中只做高亮，复用选区渲染但存放在独立字段，
+                // 避免覆盖用户手动拖选的内容（否则 Ctrl+C 会复制查找词）。
+                let (start, end) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                self.last_content.search_hit =
+                    Some(SelectionRange::new(start, end, false));
+            },
         };
     }
 
@@ -288,14 +317,34 @@ impl TerminalBackend {
 
     pub fn selectable_content(&self) -> String {
         let content = self.last_content();
+        let Some(range) = content.selectable_range else {
+            return String::new();
+        };
+        // 逐行收集后再裁掉行尾空白：终端格子是等宽铺满的，
+        // 直接拼接会把大量填充空格也复制走（粘到编辑器里很难看）。
         let mut result = String::new();
-        if let Some(range) = content.selectable_range {
-            for indexed in content.grid.display_iter() {
-                if range.contains(indexed.point) {
-                    result.push(indexed.c);
+        let mut line_text = String::new();
+        let mut current_line = None;
+
+        for indexed in content.grid.display_iter() {
+            if range.contains(indexed.point) {
+                if current_line.is_some() && current_line != Some(indexed.point.line) {
+                    result.push_str(line_text.trim_end());
+                    result.push('\n');
+                    line_text.clear();
+                }
+                current_line = Some(indexed.point.line);
+                // 宽字符的占位格不再重复写入，否则中文会被复制两遍。
+                if !indexed
+                    .cell
+                    .flags
+                    .contains(term::cell::Flags::WIDE_CHAR_SPACER)
+                {
+                    line_text.push(indexed.c);
                 }
             }
         }
+        result.push_str(line_text.trim_end());
         result
     }
 
@@ -306,10 +355,13 @@ impl TerminalBackend {
             Some(s) => s.to_range(&terminal),
             None => None,
         };
+        // 查找命中区域已随命令写入 last_content，这里只重新计算坐标随滚动变化的部分。
+        let search_hit = self.last_content.search_hit;
 
         let cursor = terminal.grid_mut().cursor_cell().clone();
         self.last_content.grid = terminal.grid().clone();
         self.last_content.selectable_range = selectable_range;
+        self.last_content.search_hit = search_hit;
         self.last_content.cursor = cursor.clone();
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
@@ -318,6 +370,76 @@ impl TerminalBackend {
 
     pub fn last_content(&self) -> &RenderableContent {
         &self.last_content
+    }
+
+    /// 在回滚缓冲 + 可视区域内查找 `query`，返回所有命中（按行从上到下）。
+    ///
+    /// `case_sensitive` 为 false 时按 Unicode 小写比较。空查询返回空列表。
+    pub fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<SelectionRange> {
+        let mut hits = Vec::new();
+        if query.is_empty() {
+            return hits;
+        }
+        // 大小写折叠只对单字符映射安全；这里按字符逐个折叠，
+        // 保证 `İ` 之类的多字节字符也能正确比较而不会 panic。
+        let needle: Vec<char> = if case_sensitive {
+            query.chars().collect()
+        } else {
+            query
+                .chars()
+                .flat_map(|c| c.to_lowercase().collect::<Vec<_>>())
+                .collect()
+        };
+        if needle.is_empty() {
+            return hits;
+        }
+
+        let term = self.term.lock();
+        let grid = term.grid();
+        let lines = grid.screen_lines() as i32;
+        let cols = grid.columns();
+        if cols == 0 {
+            return hits;
+        }
+        let top = -(grid.history_size() as i32);
+        let bottom = lines - 1;
+
+        // 整行拼成一个字符串再匹配，避免在网格里手写状态机。
+        for line in top..=bottom {
+            let row = &grid[Line(line)];
+            let mut text: Vec<char> = Vec::with_capacity(cols);
+            for col in 0..cols {
+                let c = row[Column(col)].c;
+                text.push(if case_sensitive {
+                    c
+                } else {
+                    c.to_lowercase().next().unwrap_or(c)
+                });
+            }
+            // 朴素子串匹配：终端查找的关键词通常很短，KMP 的收益可以忽略。
+            if needle.len() > text.len() {
+                continue;
+            }
+            for start in 0..=(text.len() - needle.len()) {
+                if text[start..start + needle.len()] == needle[..] {
+                    hits.push(SelectionRange::new(
+                        Point::new(Line(line), Column(start)),
+                        Point::new(Line(line), Column(start + needle.len() - 1)),
+                        false,
+                    ));
+                }
+            }
+            // 命中过多时截断，避免超长历史配合短查询把 UI 卡住。
+            if hits.len() >= 2000 {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// 清除查找高亮。
+    pub fn clear_search_hit(&mut self) {
+        self.last_content.search_hit = None;
     }
 
     fn process_link_action(
@@ -586,6 +708,8 @@ pub struct RenderableContent {
     pub grid: Grid<Cell>,
     pub hovered_hyperlink: Option<RangeInclusive<Point>>,
     pub selectable_range: Option<SelectionRange>,
+    /// 查找命中的区域（仅用于高亮，与用户选区互相独立）。
+    pub search_hit: Option<SelectionRange>,
     pub cursor: Cell,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
@@ -597,6 +721,7 @@ impl Default for RenderableContent {
             grid: Grid::new(0, 0, 0),
             hovered_hyperlink: None,
             selectable_range: None,
+            search_hit: None,
             cursor: Cell::default(),
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),

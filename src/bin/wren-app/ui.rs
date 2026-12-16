@@ -102,29 +102,111 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// 内置配色方案名列表，供设置面板展示。
+pub const THEME_NAMES: [&str; 4] = ["wren", "default", "solarized-dark", "gruvbox-dark"];
+
+/// 快捷键速查表，展示在设置面板底部。
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+Shift+T", "新建本地终端"),
+    ("Ctrl+Shift+N", "打开连接管理"),
+    ("Ctrl+Shift+W / Ctrl+W", "关闭当前标签"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "切换标签"),
+    ("Alt+1…9", "跳到第 N 个标签"),
+    ("Ctrl+F", "在终端中查找"),
+    ("Ctrl+Shift+E", "左右分屏 / 取消分屏"),
+    ("Ctrl+Shift+O", "在左右栏之间切换焦点"),
+    ("F2", "重命名当前标签"),
+    ("Ctrl+,", "打开设置"),
+    ("Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 复位字号"),
+    ("Ctrl+Shift+C / Ctrl+Shift+V", "复制 / 粘贴"),
+    ("F12", "展开或收起系统详情"),
+];
+
 pub fn terminal_theme() -> TerminalTheme {
-    let mut p = ColorPalette::default();
-    p.foreground = "#d6e2f0".into();
-    p.background = "#0a101a".into();
-    p.black = "#0a101a".into();
-    p.red = "#ff6b72".into();
-    p.green = "#41d69a".into();
-    p.yellow = "#f2c46d".into();
-    p.blue = "#6cb6ff".into();
-    p.magenta = "#c792ea".into();
-    p.cyan = "#5fd7d7".into();
-    p.white = "#cdd9e5".into();
-    p.bright_black = "#5b6b80".into();
-    p.bright_red = "#ff8a90".into();
-    p.bright_green = "#6ff0b8".into();
-    p.bright_yellow = "#ffe08a".into();
-    p.bright_blue = "#9ad1ff".into();
-    p.bright_magenta = "#e0aaff".into();
-    p.bright_cyan = "#8af0ea".into();
-    p.bright_white = "#f4f8fc".into();
-    p.bright_foreground = Some("#f4f8fc".into());
-    p.dim_foreground = "#78889c".into();
-    TerminalTheme::new(Box::new(p))
+    terminal_theme_named("wren")
+}
+
+/// 按名称构造终端配色。未知名称回退到 `wren`，不会让界面变成看不清的样子。
+pub fn terminal_theme_named(name: &str) -> TerminalTheme {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "default" => {
+            // 上游 alacritty 默认配色。
+            TerminalTheme::new(Box::new(ColorPalette::default()))
+        },
+        "solarized-dark" => {
+            let mut p = ColorPalette::default();
+            p.foreground = "#839496".into();
+            p.background = "#002b36".into();
+            p.black = "#073642".into();
+            p.red = "#dc322f".into();
+            p.green = "#859900".into();
+            p.yellow = "#b58900".into();
+            p.blue = "#268bd2".into();
+            p.magenta = "#d33682".into();
+            p.cyan = "#2aa198".into();
+            p.white = "#eee8d5".into();
+            p.bright_black = "#002b36".into();
+            p.bright_red = "#cb4b16".into();
+            p.bright_green = "#586e75".into();
+            p.bright_yellow = "#657b83".into();
+            p.bright_blue = "#839496".into();
+            p.bright_magenta = "#6c71c4".into();
+            p.bright_cyan = "#93a1a1".into();
+            p.bright_white = "#fdf6e3".into();
+            p.bright_foreground = Some("#fdf6e3".into());
+            p.dim_foreground = "#657b83".into();
+            TerminalTheme::new(Box::new(p))
+        },
+        "gruvbox-dark" => {
+            let mut p = ColorPalette::default();
+            p.foreground = "#ebdbb2".into();
+            p.background = "#282828".into();
+            p.black = "#282828".into();
+            p.red = "#cc241d".into();
+            p.green = "#98971a".into();
+            p.yellow = "#d79921".into();
+            p.blue = "#458588".into();
+            p.magenta = "#b16286".into();
+            p.cyan = "#689d6a".into();
+            p.white = "#a89984".into();
+            p.bright_black = "#928374".into();
+            p.bright_red = "#fb4934".into();
+            p.bright_green = "#b8bb26".into();
+            p.bright_yellow = "#fabd2f".into();
+            p.bright_blue = "#83a598".into();
+            p.bright_magenta = "#d3869b".into();
+            p.bright_cyan = "#8ec07c".into();
+            p.bright_white = "#ebdbb2".into();
+            p.bright_foreground = Some("#fbf1c7".into());
+            p.dim_foreground = "#7c6f64".into();
+            TerminalTheme::new(Box::new(p))
+        },
+        _ => {
+            // 与界面深蓝底色配套的默认方案。
+            let mut p = ColorPalette::default();
+            p.foreground = "#d6e2f0".into();
+            p.background = "#0a101a".into();
+            p.black = "#0a101a".into();
+            p.red = "#ff6b72".into();
+            p.green = "#41d69a".into();
+            p.yellow = "#f2c46d".into();
+            p.blue = "#6cb6ff".into();
+            p.magenta = "#c792ea".into();
+            p.cyan = "#5fd7d7".into();
+            p.white = "#cdd9e5".into();
+            p.bright_black = "#5b6b80".into();
+            p.bright_red = "#ff8a90".into();
+            p.bright_green = "#6ff0b8".into();
+            p.bright_yellow = "#ffe08a".into();
+            p.bright_blue = "#9ad1ff".into();
+            p.bright_magenta = "#e0aaff".into();
+            p.bright_cyan = "#8af0ea".into();
+            p.bright_white = "#f4f8fc".into();
+            p.bright_foreground = Some("#f4f8fc".into());
+            p.dim_foreground = "#78889c".into();
+            TerminalTheme::new(Box::new(p))
+        },
+    }
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -442,6 +524,12 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
     let mut new_kind: Option<SessionKind> = None;
     let mut open_connect = false;
     let mut new_ssh_form = false;
+    // 右键菜单产生的动作。
+    let mut rename_at: Option<usize> = None;
+    let mut duplicate: Option<usize> = None;
+    let mut move_from_to: Option<(usize, usize)> = None;
+    let mut split_at: Option<usize> = None;
+    let mut unsplit = false;
 
     egui::TopBottomPanel::top("wren-tabs")
         .frame(
@@ -457,18 +545,32 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for (i, s) in app.sessions.iter().enumerate() {
+                            let count = app.sessions.len();
+                            for i in 0..count {
                                 let active = i == app.active;
-                                let (dot, title) = match s.state {
+                                let state = app.sessions[i].state;
+                                let raw_title = app.sessions[i].title();
+                                let hover_target = app.sessions[i].kind.target();
+                                let term_title = app.sessions[i].term_title().map(str::to_string);
+                                let (dot, title) = match state {
                                     SessionState::Running => (
                                         if active { ACCENT } else { DIM },
-                                        s.title(),
+                                        raw_title,
                                     ),
-                                    SessionState::Exited(_) => (RED, s.title()),
-                                    SessionState::Failed => (RED, s.title()),
+                                    SessionState::Exited(_) => (RED, raw_title),
+                                    SessionState::Failed => (RED, raw_title),
                                 };
-                                let title = format::shorten(&title, 28);
-                                egui::Frame::NONE
+                                let short = format::shorten(&title, 28);
+                                let renaming_this = app.renaming == Some(i);
+                                // 正在右栏分屏的标签在标题前加一个标记，避免看不出哪一个被分出去了。
+                                let split_this = app.is_split_target(i);
+                                let tab_label = if split_this {
+                                    format!("◫ {short}")
+                                } else {
+                                    short.clone()
+                                };
+
+                                let frame_resp = egui::Frame::NONE
                                     .fill(if active { CARD_HOVER } else { Color32::TRANSPARENT })
                                     .corner_radius(CornerRadius::same(6))
                                     .stroke(if active {
@@ -489,38 +591,117 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                                 3.0,
                                                 dot,
                                             );
-                                            let label = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(title)
-                                                        .size(12.0)
-                                                        .color(if active { TEXT } else { DIM }),
-                                                )
-                                                .frame(false),
-                                            );
-                                            if label.clicked() {
-                                                select = Some(i);
-                                            }
-                                            if label.double_clicked() {
-                                                // 双击标签重连当前会话
-                                                new_kind = Some(s.kind.clone());
-                                                close = Some(i);
-                                            }
-                                            let close_btn = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new("×").size(12.0).color(DIM),
-                                                )
-                                                .frame(false),
-                                            );
-                                            if close_btn.clicked() {
-                                                close = Some(i);
+
+                                            if renaming_this {
+                                                // 重命名：回车提交，Esc 取消，失焦也提交。
+                                                let edit = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut app.rename_buffer,
+                                                    )
+                                                    .desired_width(120.0)
+                                                    .font(egui::TextStyle::Small),
+                                                );
+                                                edit.request_focus();
+                                                if ui.input(|inp| {
+                                                    inp.key_pressed(egui::Key::Enter)
+                                                }) {
+                                                    app.commit_rename();
+                                                } else if ui.input(|inp| {
+                                                    inp.key_pressed(egui::Key::Escape)
+                                                }) {
+                                                    app.cancel_rename();
+                                                } else if edit.lost_focus() {
+                                                    app.commit_rename();
+                                                }
+                                            } else {
+                                                let label = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(tab_label)
+                                                            .size(12.0)
+                                                            .color(if active { TEXT } else { DIM }),
+                                                    )
+                                                    .frame(false),
+                                                );
+                                                if label.clicked() {
+                                                    select = Some(i);
+                                                }
+                                                if label.double_clicked() {
+                                                    // 双击标签直接进入重命名，比「重连」更常用。
+                                                    rename_at = Some(i);
+                                                }
+                                                let close_btn = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new("×").size(12.0).color(DIM),
+                                                    )
+                                                    .frame(false),
+                                                );
+                                                if close_btn.clicked() {
+                                                    close = Some(i);
+                                                }
                                             }
                                         });
-                                    })
-                                    .response
-                                    .on_hover_text(match s.term_title() {
-                                        Some(t) => format!("{}\n终端标题：{}", s.kind.target(), t),
-                                        None => s.kind.target(),
                                     });
+
+                                if !renaming_this {
+                                    frame_resp.response.context_menu(|ui| {
+                                        if ui.button("重命名 (F2)").clicked() {
+                                            rename_at = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("复制为新标签").clicked() {
+                                            duplicate = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if app.is_split_target(i) {
+                                            if ui.button("取消分屏").clicked() {
+                                                unsplit = true;
+                                                ui.close_menu();
+                                            }
+                                        } else if ui
+                                            .add_enabled(
+                                                count > 1,
+                                                egui::Button::new("在右侧分屏"),
+                                            )
+                                            .clicked()
+                                        {
+                                            split_at = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(i > 0, egui::Button::new("左移"))
+                                            .clicked()
+                                        {
+                                            move_from_to = Some((i, i - 1));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                i + 1 < count,
+                                                egui::Button::new("右移"),
+                                            )
+                                            .clicked()
+                                        {
+                                            move_from_to = Some((i, i + 1));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("关闭标签").clicked() {
+                                            close = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("关闭其它标签").clicked() {
+                                            close = Some(usize::MAX - i);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
+
+                                frame_resp.response.on_hover_text(match term_title {
+                                    Some(t) => format!("{hover_target}\n终端标题：{t}"),
+                                    None => hover_target,
+                                });
                                 ui.add_space(2.0);
                             }
 
@@ -588,16 +769,64 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     {
                         open_connect = true;
                     }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("⌕").size(13.0).color(DIM),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("在终端中查找 (Ctrl+F)")
+                        .clicked()
+                    {
+                        app.find_open = !app.find_open;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("⚙").size(13.0).color(DIM),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("设置 (Ctrl+,)")
+                        .clicked()
+                    {
+                        app.settings_open = true;
+                    }
                 });
             });
         });
 
     if let Some(i) = select {
-        app.active = i;
-        app.focus_terminal = true;
+        app.select_tab(i);
     }
     if let Some(i) = close {
-        app.close_session(i);
+        // 高位标记表示「关闭其它标签」：usize::MAX - i 会落在极大值，
+        // 用这个约定避免再引入一个额外的局部枚举。
+        if i > app.sessions.len() {
+            let keep = usize::MAX - i;
+            app.close_other_sessions(keep);
+        } else {
+            app.close_session(i);
+        }
+    }
+    if let Some(i) = rename_at {
+        app.active = i;
+        app.begin_rename_at(Some(i));
+    }
+    if let Some(i) = duplicate {
+        if let Some(kind) = app.sessions.get(i).map(|s| s.kind.clone()) {
+            app.open_session(kind);
+        }
+    }
+    if let Some((from, to)) = move_from_to {
+        app.move_session(from, to);
+    }
+    if let Some(i) = split_at {
+        app.open_split(Some(i));
+    }
+    if unsplit {
+        app.close_split();
     }
     if let Some(kind) = new_kind {
         app.open_session(kind);
@@ -1028,22 +1257,511 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
     }
 }
 
+/// 终端内查找栏（Ctrl+F）。
+///
+/// 命中结果每次打开栏、修改关键词或勾选大小写时重新计算；
+/// 当前定位的命中项会滚动到可视区并加高亮，其它命中项不单独渲染
+/// （终端库里同时维护多个高亮会显著增加渲染复杂度，收益有限）。
+pub fn find_bar(app: &mut WrenApp, ctx: &egui::Context) {
+    if !app.find_open {
+        return;
+    }
+    let Some(idx) = app.focused_index() else {
+        app.find_open = false;
+        return;
+    };
+    if app.sessions[idx].backend.is_none() {
+        app.find_open = false;
+        return;
+    }
+
+    let mut close_bar = false;
+    // 命中索引（0 表示没有定位）。
+    let mut goto: Option<usize> = None;
+
+    // 关键词或大小写策略变化时重算命中列表；否则复用缓存，
+    // 避免每帧都扫一遍回滚缓冲（长历史下会明显掉帧）。
+    let key = (app.find_query.clone(), app.find_case_sensitive);
+    if app.find_cache_key.as_ref() != Some(&key) {
+        app.find_cache = app.sessions[idx]
+            .backend
+            .as_ref()
+            .map(|b| b.find_all(&app.find_query, app.find_case_sensitive))
+            .unwrap_or_default();
+        app.find_cache_key = Some(key);
+        app.find_current = 0;
+        app.find_hits = app.find_cache.len();
+    }
+
+    egui::TopBottomPanel::bottom("wren-find")
+        .frame(
+            egui::Frame::NONE
+                .fill(CARD)
+                .inner_margin(Margin::symmetric(10, 6))
+                .stroke(Stroke::new(1.0_f32, BORDER)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("查找").size(11.5).color(DIM));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut app.find_query)
+                        .hint_text("输入要查找的文本")
+                        .desired_width(220.0)
+                        .font(egui::TextStyle::Small),
+                );
+                // 只在刚打开查找栏时抢一次焦点；每帧 request_focus 会让
+                // 「上一个/下一个」按钮永远点不动。
+                if app.find_focus_pending {
+                    response.request_focus();
+                    app.find_focus_pending = false;
+                }
+
+                let mut cs = app.find_case_sensitive;
+                if ui.checkbox(&mut cs, RichText::new("区分大小写").size(11.0)).changed() {
+                    app.find_case_sensitive = cs;
+                    // 大小写策略变化后缓存失效，下一帧重算。
+                    app.find_cache_key = None;
+                    app.find_current = 0;
+                }
+
+                if ui.button("上一个").clicked() {
+                    goto = Some(usize::MAX);
+                }
+                if ui.button("下一个").clicked() {
+                    goto = Some(usize::MAX - 1);
+                }
+                if ui.button("关闭").clicked() {
+                    close_bar = true;
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_bar = true;
+                }
+
+                // 右侧显示命中计数。
+                let total = app.find_cache.len();
+                if !app.find_query.is_empty() {
+                    let label = if total == 0 {
+                        "无匹配".to_string()
+                    } else {
+                        format!("{}/{}", app.find_current.min(total), total)
+                    };
+                    ui.label(RichText::new(label).size(11.0).color(DIM));
+                }
+            });
+        });
+
+    if close_bar {
+        app.find_open = false;
+        app.find_query.clear();
+        app.find_hits = 0;
+        app.find_current = 0;
+        app.find_cache_key = None;
+        app.find_cache.clear();
+        if let Some(b) = app.sessions[idx].backend.as_mut() {
+            b.clear_search_hit();
+        }
+        app.focus_terminal = true;
+        return;
+    }
+
+    if let Some(dir) = goto {
+        navigate_find(app, idx, dir == usize::MAX);
+    }
+}
+
+/// 在命中列表里前后移动并高亮当前项。
+fn navigate_find(app: &mut WrenApp, idx: usize, backward: bool) {
+    let hits = app.find_cache.clone();
+    if hits.is_empty() {
+        if let Some(backend) = app.sessions[idx].backend.as_mut() {
+            backend.clear_search_hit();
+        }
+        app.find_current = 0;
+        return;
+    }
+    let Some(backend) = app.sessions[idx].backend.as_mut() else {
+        return;
+    };
+    // 环形移动：到末尾继续往前回到第一条。
+    let n = hits.len();
+    let cur = app.find_current.min(n - 1);
+    let next = if backward {
+        (cur + n - 1) % n
+    } else {
+        (cur + 1) % n
+    };
+    app.find_current = next + 1; // 对外用 1-based 显示
+    let hit = hits[next];
+    // 把命中行滚动到可视区中部附近，避免它贴在屏幕边缘。
+    let line = hit.start.line.0;
+    backend.process_command(BackendCommand::ScrollToLine(line));
+    backend.process_command(BackendCommand::SelectRange(hit.start, hit.end));
+    app.focus_terminal = false;
+}
+
+/// 设置面板（Ctrl+,）。
+pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
+    if !app.settings_open {
+        return;
+    }
+    let mut open = app.settings_open;
+    let mut theme_changed: Option<String> = None;
+    let mut font_changed = false;
+    let mut scrollback_changed = false;
+
+    egui::Window::new("设置")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(520.0)
+        .min_width(520.0)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(520.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("wren-settings-grid")
+                        .num_columns(2)
+                        .spacing([16.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("终端配色").size(12.0).color(TEXT));
+                            let mut selected = app.cfg.theme.clone();
+                            egui::ComboBox::from_id_salt("wren-theme-select")
+                                .selected_text(selected.clone())
+                                .show_ui(ui, |ui| {
+                                    for name in crate::ui::THEME_NAMES {
+                                        if ui
+                                            .selectable_value(
+                                                &mut selected,
+                                                name.to_string(),
+                                                name,
+                                            )
+                                            .clicked()
+                                        {
+                                            theme_changed = Some(name.to_string());
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(RichText::new("字号").size(12.0).color(TEXT));
+                            ui.horizontal(|ui| {
+                                let mut size = app.cfg.font_size;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut size,
+                                            app.cfg.font_size_min..=app.cfg.font_size_max,
+                                        )
+                                        .step_by(0.5),
+                                    )
+                                    .changed()
+                                {
+                                    app.cfg.font_size = size;
+                                    font_changed = true;
+                                }
+                                if ui.button("恢复默认").clicked() {
+                                    app.reset_font();
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("回滚缓冲").size(12.0).color(TEXT));
+                            ui.horizontal(|ui| {
+                                let mut lines = app.cfg.scrollback_lines;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut lines,
+                                            1_000..=200_000usize,
+                                        )
+                                        .logarithmic(true)
+                                        .suffix(" 行"),
+                                    )
+                                    .changed()
+                                {
+                                    app.cfg.scrollback_lines = lines;
+                                    scrollback_changed = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("本地刷新").size(12.0).color(TEXT));
+                            ui.horizontal(|ui| {
+                                let mut ms = app.cfg.refresh_local_ms;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut ms, 200..=10_000u64)
+                                            .suffix(" ms"),
+                                    )
+                                    .changed()
+                                {
+                                    app.cfg.refresh_local_ms = ms;
+                                    scrollback_changed = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("WSL 刷新").size(12.0).color(TEXT));
+                            ui.add(
+                                egui::Slider::new(&mut app.cfg.refresh_wsl_ms, 500..=60_000u64)
+                                    .suffix(" ms"),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("SSH 刷新").size(12.0).color(TEXT));
+                            ui.add(
+                                egui::Slider::new(&mut app.cfg.refresh_ssh_ms, 1000..=60_000u64)
+                                    .suffix(" ms"),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("恢复标签").size(12.0).color(TEXT));
+                            ui.checkbox(
+                                &mut app.cfg.restore_tabs,
+                                RichText::new("下次启动恢复上次的标签").size(11.5),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("分屏").size(12.0).color(TEXT));
+                            ui.horizontal(|ui| {
+                                let mut ratio = app.cfg.split_ratio;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut ratio, 0.2..=0.8)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    app.cfg.split_ratio = ratio;
+                                }
+                                let pct = (app.cfg.split_ratio * 100.0).round() as i32;
+                                ui.label(
+                                    RichText::new(format!("左 {pct}% / 右 {}", 100 - pct))
+                                        .size(11.0)
+                                        .color(DIM),
+                                );
+                                if app.split_backend.is_some() {
+                                    if ui.button("取消分屏").clicked() {
+                                        app.close_split();
+                                    }
+                                } else if ui
+                                    .add_enabled(
+                                        app.sessions.len() > 1,
+                                        egui::Button::new("分屏"),
+                                    )
+                                    .clicked()
+                                {
+                                    app.open_split(None);
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(
+                            "提示：回滚缓冲与刷新间隔的改动对已打开的标签不生效，需要重开标签或重启应用。",
+                        )
+                        .size(10.5)
+                        .color(DIM),
+                    );
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("快捷键").size(12.0).color(TEXT).strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("wren-shortcuts-grid")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in crate::ui::SHORTCUTS {
+                                ui.label(
+                                    RichText::new(*key)
+                                        .size(11.0)
+                                        .color(ACCENT)
+                                        .monospace(),
+                                );
+                                ui.label(RichText::new(*desc).size(11.0).color(DIM));
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+
+    if let Some(name) = theme_changed {
+        app.set_theme(&name);
+    }
+    if font_changed {
+        app.cfg.save();
+    }
+    if scrollback_changed {
+        app.note_scrollback_change();
+    }
+    if !open {
+        app.settings_open = false;
+        app.cfg.save();
+    }
+}
+
+/// 分屏两栏与中间分隔条的矩形。
+pub struct SplitRects {
+    pub left: Rect,
+    pub splitter: Rect,
+    pub right: Rect,
+}
+
+/// 分隔条宽度。
+const SPLIT_GAP: f32 = 6.0;
+/// 单栏最小宽度。窗口窄于两栏之和时会被压缩，但不会出现负宽度。
+const SPLIT_MIN_PANE: f32 = 200.0;
+
+/// 按比例切分可用区域。
+///
+/// 分成两步夹紧：先按「每栏至少 SPLIT_MIN_PANE」算出允许的左右宽度范围，
+/// 再让 `left_w` 落在这个区间里。窗口非常窄（连两栏最小宽度都放不下）时
+/// 退化为对半分，保证两栏始终非空、也不会互相穿透。
+pub fn split_rects(full: Rect, ratio: f32) -> SplitRects {
+    let usable = (full.width() - SPLIT_GAP).max(0.0);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.2, 0.8)
+    } else {
+        0.5
+    };
+
+    let left_w = if usable <= SPLIT_MIN_PANE * 2.0 {
+        // 放不下两栏最小宽度，对半分。
+        usable / 2.0
+    } else {
+        (usable * ratio).clamp(SPLIT_MIN_PANE, usable - SPLIT_MIN_PANE)
+    };
+
+    let splitter = Rect::from_min_size(
+        Pos2::new(full.left() + left_w, full.top()),
+        Vec2::new(SPLIT_GAP, full.height()),
+    );
+    SplitRects {
+        left: Rect::from_min_max(
+            full.min,
+            Pos2::new(splitter.left(), full.bottom()),
+        ),
+        splitter,
+        right: Rect::from_min_max(
+            Pos2::new(splitter.right(), full.top()),
+            full.max,
+        ),
+    }
+}
+
 pub fn terminal_area(app: &mut WrenApp, ui: &mut egui::Ui) {
-    let Some(idx) = app.active_index() else {
+    // 会话被关闭后分屏状态可能指向已消失的 backend_id，这里先修一遍。
+    app.normalize_split();
+
+    let Some(left) = app.active_index() else {
         welcome(app, ui);
         return;
     };
+    let full = ui.available_rect_before_wrap();
+
+    let Some(right) = app.split_index() else {
+        // 未分屏：和以前完全一样，只渲染当前标签。
+        let focus = app.focus_terminal;
+        if terminal_pane(app, ui, left, focus) {
+            app.focus_terminal = true;
+        }
+        return;
+    };
+
+    // ---- 左右分屏 ----
+    let panes = split_rects(full, app.cfg.split_ratio);
+    let splitter_rect = panes.splitter;
+    let left_rect = panes.left;
+    let right_rect = panes.right;
+    let usable = (full.width() - SPLIT_GAP).max(1.0);
+
+    let focus_right = app.split_focus_right;
+    let focus_enabled = app.focus_terminal;
+
+    let left_clicked = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("wren-pane-left")
+                .max_rect(left_rect),
+            |ui| terminal_pane(app, ui, left, focus_enabled && !focus_right),
+        )
+        .inner;
+
+    // 分隔条：拖动调整比例，双击恢复 50/50。
+    let bar_resp = ui.interact(
+        splitter_rect,
+        egui::Id::new("wren-splitter"),
+        Sense::click_and_drag(),
+    );
+    let bar_hot = bar_resp.hovered() || bar_resp.dragged();
+    ui.painter().rect_filled(
+        splitter_rect,
+        CornerRadius::same(2),
+        if bar_hot { ACCENT } else { BORDER },
+    );
+    if bar_hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if bar_resp.dragged() {
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            let r = ((pos.x - full.left()) / usable).clamp(0.2, 0.8);
+            app.cfg.split_ratio = r;
+        }
+    }
+    if bar_resp.drag_stopped() {
+        app.cfg.save();
+    }
+    if bar_resp.double_clicked() {
+        app.cfg.split_ratio = 0.5;
+        app.cfg.save();
+    }
+    bar_resp.on_hover_text("拖动调整左右宽度 · 双击恢复 1:1");
+
+    let right_clicked = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("wren-pane-right")
+                .max_rect(right_rect),
+            |ui| terminal_pane(app, ui, right, focus_enabled && focus_right),
+        )
+        .inner;
+
+    // 点哪一栏，键盘焦点就跟到哪一栏。
+    if left_clicked && focus_right {
+        app.split_focus_right = false;
+    }
+    if right_clicked && !focus_right {
+        app.split_focus_right = true;
+    }
+    if left_clicked || right_clicked {
+        app.focus_terminal = true;
+    }
+}
+
+/// 渲染单个会话的终端区域。返回用户是否点中了这一栏（用于分屏时转移焦点）。
+fn terminal_pane(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize, focus: bool) -> bool {
+    if app.sessions.get(idx).is_none() {
+        return false;
+    }
 
     if app.sessions[idx].backend.is_none() {
         failed_session(app, ui, idx);
-        return;
+        return false;
     }
 
     let state = app.sessions[idx].state;
     let backend_id = app.sessions[idx].backend_id;
-    let focus = app.focus_terminal;
     let size = app.cfg.font_size;
     let theme = app.term_theme.clone();
+    // 退出提示浮层需要贴在「这一栏」的底部，而不是整个窗口底部，
+    // 否则分屏时两个浮层会叠在一起。
+    let pane_rect = ui.max_rect();
 
     let mut clicked_focus = false;
     let mut restart = false;
@@ -1053,7 +1771,7 @@ pub fn terminal_area(app: &mut WrenApp, ui: &mut egui::Ui) {
         let session = &mut app.sessions[idx];
         // 上面虽然已经检查过；这里再用 let-else 兜底，避免状态被并发修改时 panic。
         let Some(backend) = session.backend.as_mut() else {
-            return;
+            return false;
         };
         egui::Frame::NONE
             .fill(Color32::from_rgb(10, 16, 26))
@@ -1138,8 +1856,12 @@ pub fn terminal_area(app: &mut WrenApp, ui: &mut egui::Ui) {
     }
 
     if state != SessionState::Running {
+        let overlay_pos = Pos2::new(
+            (pane_rect.center().x - 110.0).max(pane_rect.left()),
+            (pane_rect.bottom() - 58.0).max(pane_rect.top()),
+        );
         egui::Area::new(egui::Id::new(("wren-exit", backend_id)))
-            .anchor(Align2::CENTER_BOTTOM, [0.0, -20.0])
+            .fixed_pos(overlay_pos)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
@@ -1170,15 +1892,15 @@ pub fn terminal_area(app: &mut WrenApp, ui: &mut egui::Ui) {
             });
     }
 
-    if clicked_focus {
-        app.focus_terminal = true;
-    }
     if restart {
         app.restart_session(idx);
     } else if close_tab {
         app.close_session(idx);
     }
+
+    clicked_focus
 }
+
 
 fn failed_session(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize) {
     let kind = app.sessions[idx].kind.clone();
@@ -1295,5 +2017,129 @@ fn welcome(app: &mut WrenApp, ui: &mut egui::Ui) {
         app.open_session(SessionKind::Local);
     } else if connect {
         app.open_connect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(w: f32) -> Rect {
+        Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(w, 600.0))
+    }
+
+    #[test]
+    fn split_rects_are_contiguous_and_non_overlapping() {
+        let full = area(1200.0);
+        for ratio in [0.2f32, 0.35, 0.5, 0.66, 0.8] {
+            let p = split_rects(full, ratio);
+            assert!(p.left.width() > 0.0, "左栏宽度必须为正");
+            assert!(p.right.width() > 0.0, "右栏宽度必须为正");
+            assert!((p.left.right() - p.splitter.left()).abs() < 0.01);
+            assert!((p.splitter.right() - p.right.left()).abs() < 0.01);
+            assert!((p.right.right() - full.right()).abs() < 0.01);
+            assert!((p.left.left() - full.left()).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn split_rects_respect_min_pane() {
+        let p = split_rects(area(1200.0), 0.2);
+        // 比例想给 20%（240px），但下限是 200，仍然满足；关键是右栏不能被挤没。
+        assert!(p.left.width() >= SPLIT_MIN_PANE - 0.01);
+        assert!(p.right.width() >= SPLIT_MIN_PANE - 0.01);
+    }
+
+    #[test]
+    fn split_rects_handles_narrow_window() {
+        // 宽度不足以放下两栏最小宽度：退化为对半分，且不允许出现负宽/重叠。
+        let full = area(300.0);
+        let p = split_rects(full, 0.8);
+        assert!(p.left.width() > 0.0);
+        assert!(p.right.width() > 0.0);
+        assert!(p.left.right() <= p.splitter.left() + 0.01);
+        assert!(p.splitter.right() <= p.right.left() + 0.01);
+    }
+
+    #[test]
+    fn split_rects_clamps_bad_ratio() {
+        let full = area(1200.0);
+        // NaN 不能让布局塌掉。
+        let a = split_rects(full, f32::NAN);
+        assert!(a.left.width() > 0.0 && a.right.width() > 0.0);
+        // 越界比例夹回 20%~80%。
+        let lo = split_rects(full, -5.0);
+        let hi = split_rects(full, 99.0);
+        assert!((lo.left.width() - full.width() * 0.2).abs() < 40.0);
+        assert!((hi.left.width() - full.width() * 0.8).abs() < 40.0);
+    }
+
+    /// 真正跑一帧 egui：`scope_builder` + `interact` + `painter` 的组合
+    /// 在 debug 构建下会触发布局断言，只有跑帧才能验证。
+    #[test]
+    fn split_layout_survives_a_real_frame() {
+        for width in [320.0f32, 640.0, 1200.0, 2400.0] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            // 跑两帧：egui 的布局与交互状态需要两帧才稳定。
+            for _ in 0..2 {
+                let out = ctx.run(input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let p = split_rects(full, 0.5);
+                        let mut seen = 0;
+                        for (salt, rect) in [
+                            ("test-pane-left", p.left),
+                            ("test-pane-right", p.right),
+                        ] {
+                            ui.scope_builder(
+                                egui::UiBuilder::new().id_salt(salt).max_rect(rect),
+                                |ui| {
+                                    ui.label("x");
+                                    seen += 1;
+                                },
+                            );
+                        }
+                        assert_eq!(seen, 2, "两栏都必须被绘制");
+                        let resp = ui.interact(
+                            p.splitter,
+                            egui::Id::new("test-splitter"),
+                            Sense::click_and_drag(),
+                        );
+                        ui.painter().rect_filled(
+                            resp.rect,
+                            CornerRadius::same(2),
+                            ACCENT,
+                        );
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "宽度 {width} 下必须产出绘制指令"
+                );
+                input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(width, 600.0),
+                    )),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    #[test]
+    fn split_rects_keeps_full_height() {
+        let full = area(1200.0);
+        let p = split_rects(full, 0.5);
+        assert!((p.left.height() - full.height()).abs() < 0.01);
+        assert!((p.right.height() - full.height()).abs() < 0.01);
+        assert!((p.splitter.height() - full.height()).abs() < 0.01);
     }
 }

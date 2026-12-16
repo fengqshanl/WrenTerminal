@@ -185,6 +185,11 @@ fn sleep_until_next(stop: &AtomicBool, total: Duration) {
 // ===================== 本地采集 =====================
 
 pub fn spawn_local(ctx: egui::Context) -> StatusHandle {
+    spawn_local_with_interval(ctx, Duration::from_millis(1500))
+}
+
+/// 与 `spawn_local` 相同，但刷新间隔由调用方给出（来自配置项 `refresh_local_ms`）。
+pub fn spawn_local_with_interval(ctx: egui::Context, interval: Duration) -> StatusHandle {
     let (handle, snapshot, stop) = new_handle();
     let _ = thread::Builder::new()
         .name("wren-local-stats".into())
@@ -379,7 +384,7 @@ pub fn spawn_local(ctx: egui::Context) -> StatusHandle {
                     *slot = snap;
                 }
                 ctx.request_repaint();
-                sleep_until_next(&stop, Duration::from_millis(1500));
+                sleep_until_next(&stop, interval);
             }
         });
 
@@ -842,6 +847,11 @@ fn poll_remote(target: &RemoteTarget) -> Result<(String, Duration), String> {
                 .arg("ServerAliveCountMax=1")
                 .arg("-o")
                 .arg("LogLevel=ERROR");
+            // 跳板机必须同样带上，否则状态栏在跳板机后面永远显示离线。
+            let jump = profile.proxy_jump.trim();
+            if !jump.is_empty() {
+                c.arg("-J").arg(jump);
+            }
             if profile.port != 0 && profile.port != 22 {
                 c.arg("-p").arg(profile.port.to_string());
             }

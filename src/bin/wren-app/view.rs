@@ -7,6 +7,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use egui::epaint::RectShape;
 use egui::{CornerRadius, Key};
+use egui::Color32;
 use egui::Modifiers;
 use egui::MouseWheelUnit;
 use egui::Shape;
@@ -37,6 +38,11 @@ pub struct TerminalViewState {
     is_dragged: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
+    /// 输入法正在拼写（未上屏）的预编辑文本。为空表示当前没有组合。
+    ///
+    /// egui 的 IME 提交走独立事件 `Event::Ime(ImeEvent::Commit)`，与
+    /// `Event::Text` 互斥；原实现只处理 `Text`，因此中文选词上屏的字符被丢弃。
+    ime_preedit: String,
 }
 
 pub struct TerminalView<'a> {
@@ -156,6 +162,22 @@ impl<'a> TerminalView<'a> {
         // 否则右侧滚动条、状态栏等位置的点击会被误判为终端选区。
         let pointer_inside = layout.contains_pointer();
         let modifiers = layout.ctx.input(|i| i.modifiers);
+
+        // 主动向 egui 申请 IME。egui-winit 只有在 `platform_output.ime` 为 Some
+        // 时才会调用 `window.set_ime_allowed(true)`；该项原本只由 TextEdit 设置，
+        // 终端部件不设置就完全不弹输入法候选框，中文无法输入。
+        // 矩形取终端区域，光标位置取左上角，候选框会贴在终端附近。
+        let ime_rect = layout.rect;
+        layout.ctx.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                rect: ime_rect,
+                cursor_rect: egui::Rect::from_min_size(
+                    ime_rect.min,
+                    egui::vec2(1.0, self.font.font_type().size),
+                ),
+            });
+        });
+
         let events = layout.ctx.input(|i| i.events.clone());
         for event in events {
             if !pointer_inside
@@ -180,6 +202,14 @@ impl<'a> TerminalView<'a> {
                         self.backend,
                         &self.bindings_layout,
                         modifiers,
+                    ))
+                },
+                // 输入法事件单独处理：Commit 才是真正的上屏文本，Preedit 只是候选。
+                egui::Event::Ime(ime) => {
+                    input_actions.push(process_ime_event(
+                        ime,
+                        self.backend,
+                        &mut state.ime_preedit,
                     ))
                 },
                 egui::Event::MouseWheel { unit, delta, .. } => input_actions
@@ -275,6 +305,10 @@ impl<'a> TerminalView<'a> {
                     r.contains(&indexed.point)
                         && r.contains(&state.current_mouse_position_on_grid)
                 });
+            // 查找命中高亮：用独立配色，避免与用户选区混淆。
+            let is_search_hit = content
+                .search_hit
+                .is_some_and(|r| r.contains(indexed.point));
 
             let x = layout_min.x + (cell_width * indexed.point.column.0 as f32);
             let line_num =
@@ -295,6 +329,19 @@ impl<'a> TerminalView<'a> {
 
             if is_inverse || is_selected {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+
+            // 查找命中：不改前后景，只在格子上盖一层半透明高亮，
+            // 这样即使命中在彩色文本上也能看清原色。
+            if is_search_hit {
+                shapes.push(Shape::Rect(RectShape::filled(
+                    Rect::from_min_size(
+                        Pos2::new(x, y),
+                        Vec2::new(cell_width + 1.0, cell_height + 1.0),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(255, 200, 80, 90),
+                )));
             }
 
             if global_bg != bg {
@@ -357,6 +404,40 @@ impl<'a> TerminalView<'a> {
         }
 
         painter.extend(shapes);
+    }
+}
+
+/// 处理输入法事件。
+///
+/// - `Commit`：用户选词上屏，把文本写入 PTY（等价于键盘输入）。
+/// - `Preedit`：正在拼写，尚未上屏，只更新本地状态用于界面提示，不能写入 PTY。
+/// - `Enabled` / `Disabled`：清理预编辑状态即可。
+///
+/// 这是中文输入的关键路径：egui 不会为 IME 上屏的字符再发一次 `Event::Text`，
+/// 只发 `Event::Ime(ImeEvent::Commit)`。
+fn process_ime_event(
+    ime: egui::ImeEvent,
+    backend: &TerminalBackend,
+    preedit: &mut String,
+) -> InputAction {
+    match ime {
+        egui::ImeEvent::Commit(text) => {
+            preedit.clear();
+            if text.is_empty() {
+                InputAction::Ignore
+            } else {
+                let _ = backend;
+                InputAction::BackendCall(BackendCommand::Write(text.into_bytes()))
+            }
+        },
+        egui::ImeEvent::Preedit(text) => {
+            *preedit = text;
+            InputAction::Ignore
+        },
+        egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => {
+            preedit.clear();
+            InputAction::Ignore
+        },
     }
 }
 
@@ -526,7 +607,7 @@ fn process_left_button(
             pressed,
         ))
     } else if pressed {
-        process_left_button_pressed(state, layout, position)
+        process_left_button_pressed(state, layout, position, modifiers)
     } else {
         process_left_button_released(
             state,
@@ -543,9 +624,10 @@ fn process_left_button_pressed(
     state: &mut TerminalViewState,
     layout: &Response,
     position: Pos2,
+    modifiers: &Modifiers,
 ) -> InputAction {
     state.is_dragged = true;
-    InputAction::BackendCall(build_start_select_command(layout, position))
+    InputAction::BackendCall(build_start_select_command(layout, position, modifiers))
 }
 
 fn process_left_button_released(
@@ -553,12 +635,14 @@ fn process_left_button_released(
     layout: &Response,
     backend: &TerminalBackend,
     bindings_layout: &BindingsLayout,
-    position: Pos2,
+    _position: Pos2,
     modifiers: &Modifiers,
 ) -> InputAction {
     state.is_dragged = false;
+    // 双击/三击在按下时已经建好选区，这里不再重建，否则会把
+    // 刚落定的整词/整行选区又覆盖回单点选区。
     if layout.double_clicked() || layout.triple_clicked() {
-        InputAction::BackendCall(build_start_select_command(layout, position))
+        InputAction::Ignore
     } else {
         let terminal_content = backend.last_content();
         let binding_action = bindings_layout.get_action(
@@ -581,8 +665,13 @@ fn process_left_button_released(
 fn build_start_select_command(
     layout: &Response,
     cursor_position: Pos2,
+    modifiers: &Modifiers,
 ) -> BackendCommand {
-    let selection_type = if layout.double_clicked() {
+    // Alt+拖拽是块选择，Shift+拖拽是扩展选区，双击选词，三击选整行。
+    // 顺序有讲究：块选择的优先级最高，因为它是用户明确按下的修饰键。
+    let selection_type = if modifiers.alt {
+        SelectionType::Block
+    } else if layout.double_clicked() {
         SelectionType::Semantic
     } else if layout.triple_clicked() {
         SelectionType::Lines

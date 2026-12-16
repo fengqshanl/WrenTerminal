@@ -99,6 +99,8 @@ pub struct Session {
     pub stats: Option<StatusHandle>,
     /// 终端程序通过 OSC 设置的真实标题（例如 vim / ssh 的窗口标题）。
     pub term_title: Option<String>,
+    /// 用户在标签栏里自定义的名称（F2 重命名）。None 表示跟随 `kind` 自动生成。
+    pub custom_title: Option<String>,
 }
 
 impl Session {
@@ -108,6 +110,17 @@ impl Session {
         ctx: &egui::Context,
         events: Sender<(u64, PtyEvent)>,
     ) -> Self {
+        Self::spawn_with(backend_id, kind, ctx, events, &crate::config::AppConfig::default())
+    }
+
+    /// 带配置创建会话：回滚行数与状态刷新间隔都取自 `cfg`。
+    pub fn spawn_with(
+        backend_id: u64,
+        kind: SessionKind,
+        ctx: &egui::Context,
+        events: Sender<(u64, PtyEvent)>,
+        cfg: &crate::config::AppConfig,
+    ) -> Self {
         let mut session = Self {
             backend_id,
             kind,
@@ -116,6 +129,7 @@ impl Session {
             spawn_error: None,
             stats: None,
             term_title: None,
+            custom_title: None,
         };
 
         let (shell, args, cwd) = match &session.kind {
@@ -137,21 +151,26 @@ impl Session {
             shell,
             args,
             working_directory: cwd,
+            scrolling_history: cfg.scrollback_lines,
         };
 
         match TerminalBackend::new(backend_id, ctx.clone(), events, settings) {
             Ok(backend) => {
                 session.backend = Some(backend);
+                // 刷新间隔来自配置，原先在这里写死 4s / 8s。
+                let local_iv = Duration::from_millis(cfg.refresh_local_ms);
+                let wsl_iv = Duration::from_millis(cfg.refresh_wsl_ms);
+                let ssh_iv = Duration::from_millis(cfg.refresh_ssh_ms);
                 session.stats = match &session.kind {
-                    SessionKind::Local => Some(stats::spawn_local(ctx.clone())),
+                    SessionKind::Local => Some(stats::spawn_local_with_interval(ctx.clone(), local_iv)),
                     SessionKind::Wsl { .. } => session
                         .kind
                         .remote_target()
-                        .map(|t| stats::spawn_remote(ctx.clone(), t, Duration::from_secs(4))),
+                        .map(|t| stats::spawn_remote(ctx.clone(), t, wsl_iv)),
                     SessionKind::Ssh { .. } => session
                         .kind
                         .remote_target()
-                        .map(|t| stats::spawn_remote(ctx.clone(), t, Duration::from_secs(8))),
+                        .map(|t| stats::spawn_remote(ctx.clone(), t, ssh_iv)),
                 };
             }
             Err(e) => {
@@ -168,8 +187,16 @@ impl Session {
     }
 
     pub fn title(&self) -> String {
-        // 标签标题优先使用用户能理解的目标名（本地 / 发行版 / 服务器名）。
+        // 用户改过名字就优先用它，否则用能理解的目标名（本地 / 发行版 / 服务器名）。
         // 终端程序通过 OSC 设置的标题常常是主机名或当前路径，只作为悬停提示。
+        if let Some(t) = self
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            return t.to_string();
+        }
         self.kind.title()
     }
 
@@ -193,15 +220,32 @@ pub(crate) fn wsl_args(distro: Option<&str>) -> Vec<String> {
 
 /// 交互式 SSH 启动参数：强制分配远端 PTY，并开启保活。
 pub(crate) fn ssh_args(profile: &SshProfile) -> Vec<String> {
+    // 保活/超时都可以在 SSH 配置里调整；0 表示沿用原来的默认值。
+    let keepalive = if profile.keepalive_secs == 0 {
+        30
+    } else {
+        profile.keepalive_secs
+    };
+    let timeout = if profile.connect_timeout_secs == 0 {
+        10
+    } else {
+        profile.connect_timeout_secs
+    };
     let mut args = vec![
         "-tt".into(),
         "-o".into(),
-        "ConnectTimeout=10".into(),
+        format!("ConnectTimeout={timeout}"),
         "-o".into(),
-        "ServerAliveInterval=30".into(),
+        format!("ServerAliveInterval={keepalive}"),
         "-o".into(),
         "ServerAliveCountMax=3".into(),
     ];
+    // 跳板机：直接交给 OpenSSH 的 -J，无需自己串联多级连接。
+    let jump = profile.proxy_jump.trim();
+    if !jump.is_empty() {
+        args.push("-J".into());
+        args.push(jump.to_string());
+    }
     if profile.port != 0 && profile.port != 22 {
         args.push("-p".into());
         args.push(profile.port.to_string());
