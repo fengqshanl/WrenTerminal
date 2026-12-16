@@ -12,6 +12,40 @@
 
 ---
 
+## 0.3.3 更新
+
+### Shell 内核
+
+- **后台任务**：支持 `cmd &`，新增内置命令 `jobs` / `fg` / `bg` / `kill`（`kill %N` 走作业表，`kill PID` 走 `taskkill`）。后台进程不弹控制台窗口，`fg` 可回放全部输出并正确传递退出码。
+- **算术展开**：`$((...))` 现在真正求值，支持 `+ - * / % **`、比较与位运算。
+- **正则 grep**：`grep` 改用正则匹配，补齐 `-E -i -v -n -c -l -q -w -F -r` 与 `-A/-B/-C` 上下文。装了 Git Bash 时仍优先用 GNU 版本。
+- **`find -type`**：真正按 `-type d/f/l` 过滤，不再静默忽略该参数。
+- **新增内置命令**：`source`（`.`）、`printf`、`test`（`[`）、`read`、`eval`。
+- **`history`**：支持 `-c`、`history N`、`!!` 与 `!N`。
+- **`tail -f`**：实现跟随模式，`-f` 不再被当成文件名。
+- **长任务输出**：交互式管道改为流式转发，不再等到进程结束才一次性刷出（此前必须按 Ctrl+C 才能看到输出）。
+- **中文输入**：命令行与桌面终端均可正常输入中文（仅设输出代码页为 UTF-8，不改输入代码页）。
+- **中文输出乱码**：系统命令（`ping`/`ipconfig`/`tasklist` 等）按 OEM 代码页解码，不再出现 `Ping ...` 之类乱码。
+- **修复于 Git Bash 后备通道**：带通配符的参数（`-name '*.rs'`、`--include='*.rs'`）此前会被 Git for Windows 的 MSYS2 runtime 在 bash 启动前提前展开，导致 `find` 报 `paths must precede expression`。现在含通配符时改以单条 `-c` 字符串传递（参数经严格 POSIX 引号转义）。
+
+### 桌面应用（wren-app）
+
+- **左右分屏**：`Ctrl+Shift+E` 开关右栏，`Ctrl+Shift+O` 切换左右焦点，分隔条可拖动、双击恢复 1:1。标签右键菜单可「在右侧分屏 / 取消分屏」，正在分屏的标签带 `◫` 标记。分屏状态按会话 id 跟踪，拖动或关闭标签不会错位。
+- **终端内查找**：`Ctrl+F` 打开查找栏，支持区分大小写、上一个/下一个环形跳转与命中高亮。查找作用于当前获得焦点的那一栏。
+- **设置面板**：`Ctrl+,` 打开，可调配色方案（4 套）、字号范围、回滚缓冲（1 000–200 000 行）、本地/WSL/SSH 刷新间隔、恢复标签开关、分屏比例，并内置快捷键一览。
+- **标签增强**：右键菜单（重命名 `F2`、复制为新标签、左移/右移、关闭、关闭其它）；双击标签进入内联重命名，回车提交、Esc 取消。
+- **会话恢复**：`restore_tabs` 开启后下次启动按上次的标签列表重建（默认关闭，避免自动触发 SSH 登录）。
+- **文本选择增强**：双击选词、三击选整行、`Alt+` 块选择；复制时去除行尾填充空格，中文不再重复复制。
+- **SSH**：`SshProfile` 新增跳板机（`-J`）、`ServerAliveInterval` 保活与 `ConnectTimeout`。
+- **滚动缓冲可配**：`term::Config::scrolling_history` 由配置驱动。
+- **新快捷键**：`Ctrl+W` 关闭标签、`F2` 重命名、`Ctrl+F` 查找、`Ctrl+,` 设置。
+
+### 兼容性
+
+配置文件新增字段全部带 `#[serde(default)]`，旧的 `app.json` 可直接使用，读取时会自动补齐并夹紧越界值。
+
+---
+
 ## 快速开始
 
 ```bash
@@ -60,7 +94,7 @@ echo "ls -la" | .\target\release\wren.exe --batch
  \ \_/ / | |_) | |_____| | | \ |
   \___/  |____/          |_|  \_
 
- Wren v0.3.2  — A lightweight Linux-style shell for Windows
+ Wren v0.3.3  — A lightweight Linux-style shell for Windows
  欢迎, zhangzhe ! 输入 help 查看可用命令，exit 退出。
  提示: 支持管道 | · 重定向 > >> < · 变量 $VAR · 历史 ↑/↓ · 补全 Tab
 
@@ -350,6 +384,14 @@ src/
 1. 在 `src/builtins.rs` 的 `BUILTINS` 列表登记（用于 help/补全）
 2. 在 `is_builtin()` 的匹配中加入命令名
 3. 在 `run()` 的分发 `match` 中加入分支并实现 `cmd_xxx()` 函数
+
+**更换应用图标**：图标由 `examples/make_icon.rs` 以矢量方式生成（圆角渐变底 + 终端提示符 `>_`），可直接调整其中的配色与几何常量后重新生成：
+
+```bash
+cargo run --release --example make_icon -- installer/staging/wren.ico .workbuddy/icon-preview
+```
+
+生成后会输出 16～256 共 10 个尺寸并自动校验 ICO 可被解析；`wren-app.exe` 在编译时嵌入该文件，MSI 快捷方式也引用它。
 
 ---
 
