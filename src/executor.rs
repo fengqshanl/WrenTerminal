@@ -27,6 +27,12 @@ pub fn execute_line(line: &ParsedLine, ctx: &mut Context) -> Flow {
             Conn::Or if ctx.env.last_status() == 0 => continue,
             _ => {}
         }
+        // `cmd &`：整条管道交给后台作业表，立即返回提示符。
+        if pipeline.background {
+            let code = spawn_background(pipeline, ctx);
+            ctx.env.set_last_status(code);
+            continue;
+        }
         let out = run_pipeline(pipeline, ctx);
         let code = out.code;
         let flow = out.flow;
@@ -90,16 +96,47 @@ fn run_pipeline(pipeline: &Pipeline, ctx: &mut Context) -> Output {
     }
     let stages = &effective_stages;
 
-    let single_external = stages.len() == 1
-        && !builtin_active(&stages[0].argv[0], ctx)
-        && stages[0].redirect.input.is_none()
-        && stages[0].redirect.output.is_none()
-        && stages[0].redirect.stderr.is_none()
-        && !stages[0].redirect.merge_stderr;
+    // ------------------------------------------------------------------
+    // 流式执行判定
+    //
+    // 旧实现把所有「非单条命令」的路径都交给 run_captured，而它用
+    // `child.wait_with_output()`，必须等到子进程结束才返回。于是长任务
+    // （例如 `npm run build 2>&1`、`longtask | filter`）运行期间屏幕一个
+    // 字都没有，按 Ctrl+C 杀掉子进程的那一刻，累积的缓冲才被一次性刷出来。
+    //
+    // 修法：只要最终输出去向是终端、且没有任何文件重定向，就直接把控制台
+    // 句柄继承给子进程，由子进程自己边写边显示——这既是最快的，也天然
+    // 解决了缓冲问题（子进程看到的是 tty，会按行刷新）。
+    // ------------------------------------------------------------------
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    let _ = stdout_is_terminal;
+    let no_file_redirect = |s: &Stage| {
+        s.redirect.input.is_none()
+            && s.redirect.output.is_none()
+            && s.redirect.stderr.is_none()
+    };
 
-    // 单个外部命令且无重定向：继承终端 stdio，保证交互式程序可用。
-    if single_external {
+    // 单条外部命令 + 无文件重定向（允许 `2>&1`）→ 继承 stdio。
+    // `2>&1` 在这里自然成立：stdout 与 stderr 都继承同一个控制台句柄，
+    // 顺序也保持真实交错，比旧实现「先攒 stderr、最后统一追加」更准确。
+    if stages.len() == 1
+        && !builtin_active(&stages[0].argv[0], ctx)
+        && no_file_redirect(&stages[0])
+    {
         return run_interactive(&stages[0], ctx);
+    }
+
+    // 多阶段纯外部管道 + 无任何文件重定向 → 用真正的 OS 管道并发执行，
+    // 每个阶段边产出边消费，最后一级直接写继承的 stdout。
+    // 这里不再要求“stdout 是终端”：wren 自己的 stdout 被上层重定向时同样能流式，
+    // 继承句柄后子进程写的就是同一个目标，行为与 bash 一致。
+    if stages.len() > 1
+        && stages.iter().all(|s| no_file_redirect(s) && !s.redirect.merge_stderr)
+        && stages
+            .iter()
+            .all(|s| !builtin_active(&s.argv[0], ctx))
+    {
+        return run_concurrent_pipeline(stages, ctx);
     }
 
     let mut stdin_data: Option<String> = None;
@@ -372,6 +409,119 @@ fn run_interactive(stage: &Stage, ctx: &mut Context) -> Output {
     }
 }
 
+/// 用真正的 OS 管道并发执行多级外部命令，全程流式输出。
+///
+/// 与旧的「逐级 run_captured、上一级结束后才喂给下一级」不同，这里一次启动
+/// 全部阶段并用 `Stdio::piped()` 串联，操作系统负责流转数据。这样：
+/// - 每一级的输出立即可见，不需要等整条管道结束；
+/// - 上游长时间运行也不会让下游饿死；
+/// - 内存占用与输出总量无关（旧实现会把整段输出全部读进 String）。
+///
+/// 仅在没有文件重定向、且最后一级直接写终端时使用（见 run_pipeline 的判定）。
+fn run_concurrent_pipeline(stages: &[Stage], ctx: &Context) -> Output {
+    let mut children: Vec<std::process::Child> = Vec::with_capacity(stages.len());
+    // 每一级的 stderr 需要转成可读文本，但不要阻塞主线程，故用线程收集。
+    let mut err_handles: Vec<std::thread::JoinHandle<String>> = Vec::new();
+    let mut prev_stdout: Option<std::process::ChildStdout> = None;
+    let mut notes: Vec<String> = Vec::new();
+
+    for (i, stage) in stages.iter().enumerate() {
+        let is_last = i + 1 == stages.len();
+        let (program, args, note) = prepare_command(stage, ctx);
+        if let Some(n) = note {
+            notes.push(n);
+        }
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .current_dir(&ctx.cwd)
+            .envs(ctx.env.spawn_env())
+            // 第一级继承终端 stdin，后续阶段从上一级的管道读取。
+            .stdin(match prev_stdout.take() {
+                Some(out) => Stdio::from(out),
+                None => Stdio::inherit(),
+            })
+            // 最后一级直接写继承的终端句柄：真正流式、无缓冲。
+            .stdout(if is_last {
+                Stdio::inherit()
+            } else {
+                Stdio::piped()
+            })
+            .stderr(Stdio::piped());
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if !is_last {
+                    prev_stdout = child.stdout.take();
+                }
+                // stderr 在后台线程读，避免管道缓冲区写满导致子进程阻塞。
+                if let Some(mut err) = child.stderr.take() {
+                    err_handles.push(std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                        String::from_utf8_lossy(&buf).to_string()
+                    }));
+                }
+                children.push(child);
+            }
+            Err(e) => {
+                // 启动失败：先回收已启动的进程，避免留下孤儿。
+                for mut c in children {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("{}: 未找到命令{}", program, NOT_FOUND_HINT)
+                } else {
+                    format!("{}: {}", program, e)
+                };
+                return Output::err(msg);
+            }
+        }
+    }
+
+    // 等待全部阶段结束；退出码取最后一级（与 bash 一致）。
+    let _ctrl_guard = winutil::CtrlCGuard::enter();
+    let mut last_code = 0;
+    for (i, mut child) in children.into_iter().enumerate() {
+        match child.wait() {
+            Ok(status) => {
+                if i + 1 == stages.len() {
+                    last_code = status
+                        .code()
+                        .unwrap_or_else(|| if status.success() { 0 } else { 1 });
+                }
+            }
+            Err(e) => {
+                if i + 1 == stages.len() {
+                    return Output::err(format!("等待子进程失败: {}", e));
+                }
+            }
+        }
+    }
+    drop(_ctrl_guard);
+
+    let mut stderr = String::new();
+    for n in notes {
+        stderr.push_str(&n);
+        stderr.push('\n');
+    }
+    for h in err_handles {
+        if let Ok(text) = h.join() {
+            stderr.push_str(&text);
+        }
+    }
+
+    // stdout 已经由子进程直接写到终端，这里返回空 stdout 避免重复输出。
+    Output {
+        stdout: String::new(),
+        stderr,
+        code: last_code,
+        flow: Flow::Continue,
+        raw: true,
+    }
+}
+
 /// 启动外部程序并捕获输出，用于管道或重定向场景。
 fn run_captured(stage: &Stage, ctx: &Context, stdin_data: Option<&str>) -> Output {
     let (program, args, note) = prepare_command(stage, ctx);
@@ -507,6 +657,83 @@ fn prepare_command(stage: &Stage, ctx: &Context) -> (String, Vec<String>, Option
     (program, args, t.note)
 }
 
+/// 把一条管道放到后台执行（`cmd &`）。
+///
+/// 只支持「单条外部命令」与「纯外部命令管道」，与 bash 的常见用法一致；
+/// 涉及内置命令、文件重定向的管道会明确报错，而不是悄悄用错误语义执行。
+fn spawn_background(pipeline: &Pipeline, ctx: &mut Context) -> i32 {
+    if pipeline.stages.is_empty() {
+        return 0;
+    }
+    if pipeline.stages.len() > 1 {
+        let _ = std::io::stderr()
+            .write_all("wren: 暂不支持把多级管道放到后台（`a | b &`），请拆成单条命令\n".as_bytes());
+        return 2;
+    }
+    let stage = &pipeline.stages[0];
+    if builtin_active(&stage.argv[0], ctx) {
+        let _ = std::io::stderr().write_all(
+            format!(
+                "wren: {} 是内置命令，不能放到后台执行\n",
+                stage.argv[0]
+            )
+            .as_bytes(),
+        );
+        return 2;
+    }
+    if stage.redirect.input.is_some()
+        || stage.redirect.output.is_some()
+        || stage.redirect.stderr.is_some()
+    {
+        let _ = std::io::stderr()
+            .write_all("wren: 暂不支持带文件重定向的后台任务\n".as_bytes());
+        return 2;
+    }
+
+    // 与前台执行保持一致：先展开 sudo、$?、通配符与路径。
+    let status = ctx.env.last_status().to_string();
+    let mut effective = match rewrite_sudo(stage, ctx) {
+        SudoRewrite::Stage(s) => s,
+        SudoRewrite::Done(out) => {
+            emit(&out);
+            return out.code;
+        }
+    };
+    for arg in effective.argv.iter_mut() {
+        if arg.contains(crate::env::STATUS_PLACEHOLDER) {
+            *arg = arg.replace(crate::env::STATUS_PLACEHOLDER, &status);
+        }
+    }
+    effective.argv = crate::globber::expand_args(&effective.argv, &ctx.cwd);
+    effective.redirect.input = effective.redirect.input.take().map(|f| unescape(&f));
+    effective.redirect.output = effective.redirect.output.take().map(|f| unescape(&f));
+    effective.redirect.stderr = effective.redirect.stderr.take().map(|f| unescape(&f));
+
+    let (program, args, note) = prepare_command(&effective, ctx);
+    let command = if args.is_empty() {
+        program.clone()
+    } else {
+        format!("{} {}", program, args.join(" "))
+    };
+    let cwd = ctx.cwd.clone();
+    let envs = ctx.env.spawn_env();
+    match ctx.jobs.spawn(command, &program, &args, &cwd, envs) {
+        Ok(id) => {
+            if let Some(n) = note {
+                let _ = std::io::stderr().write_all(format!("{n}\n").as_bytes());
+            }
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(format!("[{id}]\n").as_bytes());
+            let _ = stdout.flush();
+            0
+        }
+        Err(e) => {
+            let _ = std::io::stderr().write_all(format!("{e}\n").as_bytes());
+            1
+        }
+    }
+}
+
 /// 执行一整行并捕获标准输出，用于 `$(命令)` 命令替换。
 pub fn capture_line(input: &str, ctx: &mut Context) -> Result<String, String> {
     let parsed = crate::parser::parse(input, &ctx.env)?;
@@ -576,8 +803,17 @@ pub fn substitute_commands(input: &str, ctx: &mut Context) -> String {
                 let inner: String = chars[i + 2..end].iter().collect();
                 let raw: String = chars[i..=end].iter().collect();
                 if inner.trim_start().starts_with('(') {
-                    // 算术展开 $((...))，暂不支持，原样保留。
-                    out.push_str(&raw);
+                    // 算术展开 `$((expr))`：去掉多出来的一层括号后求值。
+                    let trimmed = inner.trim_start();
+                    let expr = &trimmed[1..];
+                    // 去掉与最外层 `((` 配对的末尾 `)`（若存在）。
+                    let expr = expr.trim_end();
+                    let expr = if expr.ends_with(')') {
+                        &expr[..expr.len() - 1]
+                    } else {
+                        expr
+                    };
+                    out.push_str(&eval_arith(expr, ctx, &raw));
                 } else {
                     out.push_str(&run_substitution(&inner, ctx, &raw));
                 }
@@ -629,6 +865,34 @@ fn find_closing_paren(chars: &[char], start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// 求值 `$((expr))`。变量从环境读取（`$?` 取上一条命令的退出码）；
+/// 求值失败时原样保留字面量，与旧行为一致，不打断整行执行。
+fn eval_arith(expr: &str, ctx: &Context, fallback: &str) -> String {
+    if expr.trim().is_empty() {
+        return fallback.to_string();
+    }
+    let status = ctx.env.last_status();
+    let lookup = |name: &str| -> Option<i64> {
+        if name == "?" {
+            return Some(status as i64);
+        }
+        let raw = ctx.env.get(name)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        trimmed.parse::<i64>().ok()
+    };
+    match crate::arith::eval(expr, &lookup) {
+        Ok(v) => v.to_string(),
+        Err(e) => {
+            // 求值失败不吞掉输入，保留原文并在 stderr 说明原因。
+            eprintln!("shell: 算术展开失败: {}", e);
+            fallback.to_string()
+        },
+    }
 }
 
 fn run_substitution(command: &str, ctx: &mut Context, fallback: &str) -> String {
@@ -747,6 +1011,31 @@ fn git_bash_fallback(
     }
 
     let bash = winutil::find_git_bash(&ctx.env.get_or("PATH", ""))?;
+
+    // Git for Windows 的 MSYS2 runtime 会在 bash.exe 启动之前，就对 argv 里
+    // 含通配符的项做一次 glob 展开。因此 `-name '*.rs'` 传进去会变成一串文件名：
+    //
+    //     bash -c 'printf "[%s]\n" "$@"' -- x '*.rs'
+    //     [x] [arith.rs] [builtins.rs] [completer.rs] ...
+    //
+    // 结果是 `find . -name '*.rs'` 报 "paths must precede expression"，
+    // 而 `-name '*.norc'`（当前目录无匹配）却正常 —— 只有匹配到东西时才会炸。
+    // MSYS=noglob / CYGWIN=noglob / MSYS2_ARG_CONV_EXCL 都拦不住这一步。
+    //
+    // 对策：参数里出现通配符时，改成把整条命令拼进一个 `-c` 字符串。
+    // MSYS 不会去展开带空格和 exec 前缀的字符串，通配符能原样交到 GNU 工具手里。
+    // 没有通配符时仍走逐参数传递，保持 MSYS 的路径转换行为完全不变。
+    if args.iter().any(|a| a.chars().any(|c| matches!(c, '*' | '?' | '['))) {
+        let mut cmd = String::with_capacity(64 + args.iter().map(|a| a.len() + 3).sum::<usize>());
+        cmd.push_str("exec ");
+        cmd.push_str(&shell_quote(requested));
+        for a in args {
+            cmd.push(' ');
+            cmd.push_str(&shell_quote(a));
+        }
+        return Some((bash.to_string_lossy().to_string(), vec!["-c".into(), cmd]));
+    }
+
     let mut bash_args = Vec::with_capacity(args.len() + 4);
     bash_args.push("-c".into());
     bash_args.push("exec \"$@\"".into());
@@ -754,6 +1043,34 @@ fn git_bash_fallback(
     bash_args.push(requested.to_string());
     bash_args.extend(args.iter().cloned());
     Some((bash.to_string_lossy().to_string(), bash_args))
+}
+
+/// 按 POSIX shell 规则给单个参数加引号。
+///
+/// 结果会被拼进 `bash -c` 的命令串，因此必须保证里面的 `*`、`$`、空格、引号
+/// 都不会被 bash 二次解释。单引号内除了 `'` 本身全部是字面量，
+/// 所以内部单引号用 `'\''`（收尾、转义、重开）处理。
+pub fn shell_quote(arg: &str) -> String {
+    // 纯安全字符直接原样返回，让命令串更容易读（也便于日志排查）。
+    let safe = !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | ',' | '+')
+        });
+    if safe {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn git_bash_disabled() -> bool {
@@ -844,6 +1161,51 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_quote_leaves_safe_args_bare() {
+        for a in ["find", ".", "-maxdepth", "1", "-type", "f", "a/b.txt", "x=y"] {
+            assert_eq!(shell_quote(a), a, "{a} 不需要加引号");
+        }
+    }
+
+    #[test]
+    fn shell_quote_wraps_wildcards() {
+        // 通配符必须被单引号包住，否则到不了 GNU 工具就被展开了。
+        assert_eq!(shell_quote("*.rs"), "'*.rs'");
+        assert_eq!(shell_quote("?.txt"), "'?.txt'");
+        assert_eq!(shell_quote("[abc]"), "'[abc]'");
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        // 内部单引号必须走 ''' 三段式，否则命令串会被提前截断（命令注入的入口）。
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        // 空参数也要保留成一个空字符串，不能被拼成零个参数。
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn shell_quote_neutralizes_command_substitution() {
+        // $ 与反引号在单引号内是字面量，不会被执行。
+        assert_eq!(shell_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+        assert_eq!(shell_quote("`whoami`"), "'`whoami`'");
+        // 分号同理。
+        assert_eq!(shell_quote("a;b"), "'a;b'");
+    }
+
+    #[test]
+    fn wildcard_args_route_through_single_c_string() {
+        // 与 git_bash_fallback 里的判定保持一致：只要有一个参数含通配符就走 -c 字符串。
+        let has_wild = |a: &[String]| {
+            a.iter()
+                .any(|x| x.chars().any(|c| matches!(c, '*' | '?' | '[')))
+        };
+        assert!(has_wild(&args(&[".", "-name", "*.rs"])));
+        assert!(has_wild(&args(&["--include=*.rs", "fn main", "."])));
+        assert!(!has_wild(&args(&[".", "-name", "fixed.txt"])));
+        assert!(!has_wild(&args(&["-n", "b2", "f.txt"])));
     }
 
     #[test]

@@ -249,20 +249,26 @@ fn print_banner(ctx: &Context) {
 }
 
 /// Windows 控制台启用 UTF-8 代码页与虚拟终端（ANSI 颜色）支持。
+///
+/// 只设置**输出**代码页，不改输入代码页。原因：`SetConsoleCP(65001)`（输入
+/// 代码页设为 UTF-8）会让传统 conhost 的中文输入法失效——这是 conhost 的
+/// 已知问题，IME 上屏的字符在 UTF-8 输入代码页下无法正确进入控制台输入队列。
+/// 而 rustyline 读取按键走的是 `ReadConsoleInputW`，它返回的始终是 UTF-16，
+/// 与输入代码页无关，因此去掉这一行没有任何副作用。
 #[cfg(windows)]
 fn enable_windows_utf8() {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
         fn SetConsoleOutputCP(code_page: u32) -> i32;
-        fn SetConsoleCP(code_page: u32) -> i32;
         fn GetStdHandle(std_handle: u32) -> *mut c_void;
         fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
         fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
     }
     unsafe {
+        // 输出 UTF-8，保证中文正常显示。
         SetConsoleOutputCP(65001);
-        SetConsoleCP(65001);
+        // 输入代码页保持系统默认（通常 936/GBK），否则 IME 无法上屏。
         const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
         const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);

@@ -20,6 +20,8 @@ pub enum Token {
     AndIf,
     OrIf,
     Semi,
+    /// 单独的 `&`：把前面的命令放到后台执行。
+    Background,
 }
 
 /// 引号内出现的通配符会被加上这个前缀，避免被当成 glob 展开。
@@ -67,6 +69,8 @@ pub struct Stage {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     pub stages: Vec<Stage>,
+    /// 是否以后台方式运行（`cmd &`）。
+    pub background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +157,9 @@ pub fn tokenize(input: &str, env: &Env) -> Result<Vec<Token>, String> {
                     tokens.push(Token::AndIf);
                     i += 2;
                 } else {
-                    return Err("不支持后台任务 '&'（末尾单 &）".into());
+                    // 单独的 `&`：后台任务分隔符，由 parse 处理。
+                    tokens.push(Token::Background);
+                    i += 1;
                 }
             }
             '\'' | '"' | '\\' | _ => {
@@ -298,6 +304,8 @@ pub fn parse(input: &str, env: &Env) -> Result<ParsedLine, String> {
     let mut argv: Vec<String> = Vec::new();
     let mut redirect = Redirect::default();
     let mut conn = Conn::Always;
+    // 当前这条管道是否以后台方式运行（由末尾的 `&` 置位）。
+    let mut background = false;
     let mut expect_word: Option<&str> = None;
 
     let flush_stage = |stages: &mut Vec<Stage>, argv: &mut Vec<String>, redirect: &mut Redirect| -> Result<(), String> {
@@ -380,6 +388,7 @@ pub fn parse(input: &str, env: &Env) -> Result<ParsedLine, String> {
                     conn,
                     Pipeline {
                         stages: std::mem::take(&mut stages),
+                        background: std::mem::take(&mut background),
                     },
                 ));
                 conn = match tok {
@@ -387,6 +396,26 @@ pub fn parse(input: &str, env: &Env) -> Result<ParsedLine, String> {
                     Token::OrIf => Conn::Or,
                     _ => Conn::Always,
                 };
+            }
+            Token::Background => {
+                // `&` 只能出现在一条管道的末尾：先把当前管道收尾，
+                // 再标记为后台。`;;` 之类重复 `&` 直接报错，避免静默吞掉。
+                flush_stage(&mut stages, &mut argv, &mut redirect)?;
+                if stages.is_empty() {
+                    return Err("后台任务符 '&' 前缺少命令".into());
+                }
+                if background {
+                    return Err("多余的 '&'".into());
+                }
+                pipelines.push((
+                    conn,
+                    Pipeline {
+                        stages: std::mem::take(&mut stages),
+                        background: true,
+                    },
+                ));
+                background = false;
+                conn = Conn::Always;
             }
         }
     }
@@ -396,7 +425,13 @@ pub fn parse(input: &str, env: &Env) -> Result<ParsedLine, String> {
     }
     flush_stage(&mut stages, &mut argv, &mut redirect)?;
     if !stages.is_empty() {
-        pipelines.push((conn, Pipeline { stages }));
+        pipelines.push((
+            conn,
+            Pipeline {
+                stages,
+                background,
+            },
+        ));
     }
 
     Ok(ParsedLine { pipelines })

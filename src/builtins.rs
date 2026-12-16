@@ -2,8 +2,10 @@
 
 use crate::env::Env;
 use crate::pathutil::{self, to_posix};
+use crate::winutil;
 use colored::Colorize;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +23,11 @@ pub struct Context {
     pub sudo_hint_shown: bool,
     /// 用户别名（`alias ll='ls -l'`），持久化到 `~/.wren_aliases`。
     pub aliases: std::collections::BTreeMap<String, String>,
+    /// 位置参数（`set -- a b c` 与 `source 脚本 参数` 写入）。
+    /// 供脚本里的 `$1`、`shift` 使用；主 shell 通常为空。
+    pub positional: Vec<String>,
+    /// 后台作业表（`cmd &` 创建，`jobs`/`fg`/`bg`/`kill %N` 操作）。
+    pub jobs: crate::jobs::JobTable,
 }
 
 impl Context {
@@ -34,6 +41,8 @@ impl Context {
             interactive: true,
             sudo_hint_shown: false,
             aliases: std::collections::BTreeMap::new(),
+            positional: Vec::new(),
+            jobs: crate::jobs::JobTable::new(),
         }
     }
 
@@ -192,6 +201,17 @@ pub static BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "uptime", usage: "uptime [-p]", desc: "显示系统运行时间" },
     BuiltinInfo { name: "alias", usage: "alias [名称='命令']", desc: "查看或设置别名（保存到 ~/.wren_aliases）" },
     BuiltinInfo { name: "unalias", usage: "unalias 名称...", desc: "删除别名（-a 删除全部）" },
+    BuiltinInfo { name: "source", usage: "source 文件 [参数...]", desc: "在当前 shell 中执行脚本（别名 .）" },
+    BuiltinInfo { name: "printf", usage: "printf 格式 [参数...]", desc: "按格式输出（支持 %s %d %x %f 与转义）" },
+    BuiltinInfo { name: "test", usage: "test 表达式", desc: "条件判断（别名 [ ）" },
+    BuiltinInfo { name: "read", usage: "read [-p 提示] [-r] 变量...", desc: "从标准输入读取一行到变量" },
+    BuiltinInfo { name: "eval", usage: "eval 命令...", desc: "把参数拼接后当作一条命令执行" },
+    BuiltinInfo { name: "set", usage: "set [--] [参数...]", desc: "设置位置参数（set -- a b c）" },
+    BuiltinInfo { name: "shift", usage: "shift [N]", desc: "丢弃前 N 个位置参数" },
+    BuiltinInfo { name: "jobs", usage: "jobs", desc: "列出后台作业（cmd & 启动的）" },
+    BuiltinInfo { name: "fg", usage: "fg [%N]", desc: "把后台作业切到前台并等待结束" },
+    BuiltinInfo { name: "bg", usage: "bg [%N]", desc: "查看后台作业状态（Windows 无法真正续跑）" },
+    BuiltinInfo { name: "kill", usage: "kill %N | PID", desc: "结束后台作业或指定进程" },
 ];
 
 /// 判断命令是否为内置命令。
@@ -204,6 +224,8 @@ pub fn is_builtin(name: &str) -> bool {
         "which" | "history" | "uname" | "whoami" | "hostname" | "date" | "seq" |
         "true" | "false" | "type" | "tree" | "sleep" | "apt" | "apt-get" | "update"
         | "man" | "nproc" | "free" | "uptime" | "alias" | "unalias"
+        | "source" | "." | "printf" | "test" | "[" | "read" | "eval" | "set" | "shift"
+        | "jobs" | "fg" | "bg" | "kill"
     )
 }
 
@@ -234,14 +256,19 @@ pub fn run(name: &str, args: &[String], ctx: &mut Context, stdin: Option<&str>) 
         "unset" => cmd_unset(args, ctx),
         "env" | "printenv" => cmd_env(args, ctx),
         "which" => cmd_which(args, ctx),
-        "history" => Output::ok(
-            ctx.history
-                .iter()
-                .enumerate()
-                .map(|(i, h)| format!("{:>5}  {}", i + 1, h))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        "history" => cmd_history(args, ctx),
+        "source" | "." => cmd_source(args, ctx),
+        "printf" => cmd_printf(args),
+        "test" => cmd_test(args, ctx),
+        "[" => cmd_test_bracket(args, ctx),
+        "read" => cmd_read(args, ctx),
+        "eval" => cmd_eval(args, ctx),
+        "set" => cmd_set(args, ctx),
+        "shift" => cmd_shift(args, ctx),
+        "jobs" => cmd_jobs(args, ctx),
+        "fg" => cmd_fg(args, ctx),
+        "bg" => cmd_bg(args, ctx),
+        "kill" => cmd_kill(args, ctx),
         "uname" => cmd_uname(args, ctx),
         "whoami" => Output::ok(ctx.env.get_or("USER", "user")),
         "hostname" => Output::ok(ctx.env.get_or("COMPUTERNAME", "localhost")),
@@ -591,6 +618,10 @@ fn cmd_head_tail(args: &[String], stdin: Option<&str>, ctx: &Context, head: bool
     let cmd = if head { "head" } else { "tail" };
     let mut count: usize = 10;
     let mut files = Vec::new();
+    // tail -f / -F：持续输出文件新增内容。旧实现不识别该选项，会把 `-f`
+    // 当成文件名去读，直接报错。
+    let mut follow = false;
+    let mut retry = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "-n" && i + 1 < args.len() {
@@ -605,11 +636,34 @@ fn cmd_head_tail(args: &[String], stdin: Option<&str>, ctx: &Context, head: bool
                 Err(_) => return Output::err(format!("{}: 无效的行数", cmd)),
             }
             i += 1;
+        } else if args[i] == "-f" || args[i] == "--follow" {
+            // 只有 tail 支持 -f；head -f 按 GNU 行为报错。
+            if head {
+                return Output::err("head: 无效选项 -- f");
+            }
+            follow = true;
+            i += 1;
+        } else if args[i] == "-F" {
+            if head {
+                return Output::err("head: 无效选项 -- F");
+            }
+            follow = true;
+            retry = true;
+            i += 1;
+        } else if args[i] == "-fF" || args[i] == "-Ff" {
+            follow = true;
+            retry = true;
+            i += 1;
         } else {
             files.push(args[i].clone());
             i += 1;
         }
     }
+
+    if follow {
+        return cmd_tail_follow(&files, count, retry, ctx);
+    }
+
     match read_sources(&files, stdin, ctx) {
         Ok(sources) => {
             let mut result = String::new();
@@ -631,6 +685,90 @@ fn cmd_head_tail(args: &[String], stdin: Option<&str>, ctx: &Context, head: bool
         }
         Err(e) => Output::err(format!("{}: {}", cmd, e)),
     }
+}
+
+/// `tail -f` / `tail -F`：先打印末尾 N 行，然后持续输出文件新增内容。
+///
+/// - `-f`：文件被截断时从新末尾继续（与 GNU 一致：仍持有原句柄）。
+/// - `-F`：文件被轮转（删除/改名/重建）时重新打开。
+///
+/// 通过 Ctrl+C 结束（与真实 tail 一致，不提供其它退出方式）。
+fn cmd_tail_follow(files: &[String], count: usize, retry: bool, ctx: &Context) -> Output {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if files.is_empty() {
+        return Output::err("tail: -f 需要文件名（不能跟随标准输入）");
+    }
+
+    let paths: Vec<std::path::PathBuf> = files.iter().map(|f| ctx.resolve(f)).collect();
+
+    // 先输出每个文件的末尾内容，并记录当前位置。
+    let mut offsets: Vec<u64> = Vec::with_capacity(paths.len());
+    let mut stdout = std::io::stdout();
+    for (idx, path) in paths.iter().enumerate() {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return Output::err(format!("tail: 无法读取 '{}': {}", files[idx], e)),
+        };
+        let lines = split_lines_keep(&text);
+        let start = lines.len().saturating_sub(count);
+        if paths.len() > 1 {
+            let _ = stdout.write_all(format!("==> {} <==\n", files[idx]).as_bytes());
+        }
+        for line in lines.iter().skip(start) {
+            let _ = stdout.write_all(line.as_bytes());
+        }
+        let _ = stdout.flush();
+        offsets.push(text.len() as u64);
+    }
+
+    // 等待期间抑制 Wren 自身的 Ctrl+C 退出；Ctrl+C 通过标志位打断本循环。
+    // 进入前先清掉可能残留的上一次状态，否则会立刻退出。
+    winutil::reset_ctrl_c();
+    let _guard = winutil::CtrlCGuard::enter();
+    loop {
+        if winutil::ctrl_c_pressed() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for (idx, path) in paths.iter().enumerate() {
+            let Ok(mut f) = fs::File::open(path) else {
+                // -F：文件暂时不存在（轮转中），等它重新出现。
+                if retry {
+                    continue;
+                }
+                continue;
+            };
+            let Ok(meta) = f.metadata() else { continue };
+            let len = meta.len();
+            let off = offsets[idx];
+
+            // 文件被截断/轮转：-F 从头读，-f 只把偏移拉到新末尾。
+            if len < off {
+                if retry {
+                    offsets[idx] = 0;
+                } else {
+                    offsets[idx] = len;
+                    continue;
+                }
+            }
+            let off = offsets[idx];
+            if len <= off {
+                continue;
+            }
+            if f.seek(SeekFrom::Start(off)).is_err() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                let _ = stdout.write_all(&buf);
+                let _ = stdout.flush();
+                offsets[idx] = off + buf.len() as u64;
+            }
+        }
+    }
+
+    Output::ok("")
 }
 
 fn cmd_wc(args: &[String], stdin: Option<&str>, ctx: &Context) -> Output {
@@ -692,9 +830,42 @@ fn cmd_grep(args: &[String], stdin: Option<&str>, ctx: &Context) -> Output {
     let mut invert = false;
     let mut line_number = false;
     let mut only_matching = false;
+    let mut count_only = false;
+    let mut quiet = false;
+    let mut files_with_matches = false;
+    let mut word_regexp = false;
+    let mut fixed_string = false;
+    let mut recursive = false;
+    let mut before_ctx: usize = 0;
+    let mut after_ctx: usize = 0;
     let mut pattern: Option<String> = None;
     let mut files = Vec::new();
-    for a in args {
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        // 处理需要独立参数的选项（-A N / -B N / -C N / -e PATTERN）
+        if a == "-A" || a == "-B" || a == "-C" || a == "-e" || a == "-m" {
+            let val = args.get(i + 1).cloned();
+            match a.as_str() {
+                "-A" => after_ctx = val.and_then(|v| v.parse().ok()).unwrap_or(after_ctx),
+                "-B" => before_ctx = val.and_then(|v| v.parse().ok()).unwrap_or(before_ctx),
+                "-C" => {
+                    let n = val.and_then(|v| v.parse().ok()).unwrap_or(0);
+                    before_ctx = n;
+                    after_ctx = n;
+                },
+                "-e" => {
+                    if let Some(v) = val {
+                        pattern = Some(v);
+                    }
+                },
+                // -m（最大匹配数）接受但忽略，保持兼容不报错。
+                _ => {},
+            }
+            i += 2;
+            continue;
+        }
         if a.starts_with('-') && a.len() > 1 {
             for c in a[1..].chars() {
                 match c {
@@ -702,7 +873,15 @@ fn cmd_grep(args: &[String], stdin: Option<&str>, ctx: &Context) -> Output {
                     'v' => invert = true,
                     'n' => line_number = true,
                     'o' => only_matching = true,
-                    _ => {}
+                    'c' => count_only = true,
+                    'q' => quiet = true,
+                    'l' => files_with_matches = true,
+                    'w' => word_regexp = true,
+                    'F' => fixed_string = true,
+                    'r' | 'R' => recursive = true,
+                    // 这些选项对本实现无实际意义，接受但忽略，避免脚本中断。
+                    'E' | 'G' | 'P' | 's' | 'h' | 'H' => {},
+                    _ => {},
                 }
             }
         } else if pattern.is_none() {
@@ -710,81 +889,265 @@ fn cmd_grep(args: &[String], stdin: Option<&str>, ctx: &Context) -> Output {
         } else {
             files.push(a.clone());
         }
+        i += 1;
     }
-    let pattern = match pattern {
+
+    let raw_pattern = match pattern {
         Some(p) => p,
         None => return Output::err("grep: 缺少搜索模式"),
     };
-    let needle = if ignore_case { pattern.to_ascii_lowercase() } else { pattern.clone() };
+
+    // 构造正则：-F 时全部转义为字面量；-w 时加单词边界。
+    let mut expr = if fixed_string {
+        regex::escape(&raw_pattern)
+    } else {
+        raw_pattern.clone()
+    };
+    if word_regexp {
+        expr = format!(r"\b(?:{})\b", expr);
+    }
+    let re = match regex::RegexBuilder::new(&expr)
+        .case_insensitive(ignore_case)
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return Output::err(format!("grep: 无效的正则表达式: {}", e)),
+    };
+
+    // -r：把目录参数展开为目录下的文件列表。
+    let mut expanded_files = Vec::new();
+    if recursive {
+        for f in &files {
+            let path = ctx.resolve(f);
+            if path.is_dir() {
+                collect_files_recursive(&path, &mut expanded_files, 0);
+            } else {
+                expanded_files.push(f.clone());
+            }
+        }
+        files = expanded_files;
+    }
+
     match read_sources(&files, stdin, ctx) {
         Ok(sources) => {
             let mut result = String::new();
             let multi = sources.len() > 1;
+            let mut any_match = false;
+            let mut matched_file_names: Vec<String> = Vec::new();
+
             for (name, text) in &sources {
-                for (i, line) in text.lines().enumerate() {
-                    let hay = if ignore_case { line.to_ascii_lowercase() } else { line.to_string() };
-                    let matched = hay.contains(&needle);
-                    if matched != invert {
-                        if multi { result.push_str(name); result.push(':'); }
-                        if line_number { result.push_str(&format!("{}:", i + 1)); }
-                        if only_matching {
-                            // 空模式在 GNU grep -o 下不输出内容。这里显式处理，
-                            // 避免 `hay[pos..]` 落在 UTF-8 多字节字符中间而 panic。
-                            if needle.is_empty() {
+                let lines: Vec<&str> = text.lines().collect();
+                // 每行是否命中，供上下文输出使用。
+                let hits: Vec<bool> = lines.iter().map(|l| re.is_match(l)).collect();
+                let mut printed_any_for_file = false;
+                // 记录已经输出过的行号，避免 -A/-B 重叠区域重复打印。
+                let mut emitted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+                for (idx, line) in lines.iter().enumerate() {
+                    if hits[idx] == invert {
+                        continue;
+                    }
+                    any_match = true;
+                    printed_any_for_file = true;
+                    // -q 只关心是否存在匹配，-l 只输出文件名，-c 只输出计数：
+                    // 三种情况都不需要逐行打印。
+                    if quiet || files_with_matches || count_only {
+                        continue;
+                    }
+
+                    // 上下文：仅正向匹配时展开，`-v` 不加上下文（与 GNU 一致）。
+                    let use_context = !invert && (before_ctx > 0 || after_ctx > 0);
+                    if use_context {
+                        let start = idx.saturating_sub(before_ctx);
+                        let end = (idx + after_ctx + 1).min(lines.len());
+                        for (j, ctx_line) in lines.iter().enumerate().take(end).skip(start) {
+                            if !emitted.insert(j) {
                                 continue;
                             }
-                            // 输出匹配到的子串（可多次出现）
-                            let mut search_from = 0;
-                            while let Some(idx) = hay
-                                .get(search_from..)
-                                .and_then(|rest| rest.find(&needle))
-                            {
-                                let start = search_from + idx;
-                                let end = start + needle.len();
-                                match line.get(start..end) {
-                                    Some(m) => {
-                                        result.push_str(m);
-                                        result.push('\n');
-                                    }
-                                    None => break,
-                                }
-                                search_from = end;
-                            }
-                            if !hay.contains(&needle) { result.push_str(line); result.push('\n'); }
-                        } else {
-                            result.push_str(line);
+                            push_grep_line(&mut result, name, j, ctx_line, multi, line_number, j == idx);
+                        }
+                        continue;
+                    }
+
+                    if only_matching && !invert {
+                        // 空模式在 GNU grep -o 下不输出内容：正则引擎会把空串
+                        // 匹配到每个字符边界上，直接输出会得到一串空行。
+                        if raw_pattern.is_empty() {
+                            continue;
+                        }
+                        for m in re.find_iter(line) {
+                            if multi { result.push_str(name); result.push(':'); }
+                            if line_number { result.push_str(&format!("{}:", idx + 1)); }
+                            result.push_str(m.as_str());
                             result.push('\n');
                         }
+                    } else {
+                        push_grep_line(&mut result, name, idx, line, multi, line_number, true);
                     }
                 }
+
+                if count_only {
+                    let n = hits.iter().filter(|m| **m != invert).count();
+                    if multi { result.push_str(name); result.push(':'); }
+                    result.push_str(&format!("{}\n", n));
+                }
+                if files_with_matches && printed_any_for_file {
+                    matched_file_names.push(name.clone());
+                }
             }
-            Output::ok(result)
+
+            if files_with_matches {
+                let mut out = String::new();
+                for n in matched_file_names {
+                    out.push_str(&n);
+                    out.push('\n');
+                }
+                return Output { stdout: out, ..Output::ok("") };
+            }
+            if quiet {
+                return Output::code(if any_match { 0 } else { 1 });
+            }
+            // grep 的退出码：0 有匹配，1 无匹配（便于 && / || 与 $? 判断）。
+            let code = if any_match { 0 } else { 1 };
+            Output {
+                stdout: result,
+                stderr: String::new(),
+                code,
+                flow: Flow::Continue,
+                raw: false,
+            }
         }
         Err(e) => Output::err(format!("grep: {}", e)),
+    }
+}
+
+/// 输出一行 grep 结果。命中行用 `:` 分隔行号，上下文行用 `-`（GNU 惯例）。
+fn push_grep_line(
+    out: &mut String,
+    name: &str,
+    idx: usize,
+    line: &str,
+    multi: bool,
+    line_number: bool,
+    is_match: bool,
+) {
+    let sep = if is_match { ':' } else { '-' };
+    if multi {
+        out.push_str(name);
+        out.push(sep);
+    }
+    if line_number {
+        out.push_str(&format!("{}{}", idx + 1, sep));
+    }
+    out.push_str(line);
+    out.push('\n');
+}
+
+/// 递归收集目录下的普通文件（供 `grep -r` 使用）。
+fn collect_files_recursive(dir: &Path, out: &mut Vec<String>, depth: usize) {
+    const MAX_DEPTH: usize = 32;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files_recursive(&path, out, depth + 1);
+        } else if meta.is_file() {
+            out.push(to_posix(&path));
+        }
     }
 }
 
 fn cmd_find(args: &[String], ctx: &Context) -> Output {
     let mut root = ".".to_string();
     let mut pattern: Option<String> = None;
+    // `-type` 的目标类型：'d' 目录 / 'f' 普通文件 / 'l' 符号链接。
+    // 旧实现直接把 `-type` 的参数吃掉丢弃，导致 `-type d` 与 `-type f`
+    // 返回完全相同的列表。
+    let mut entry_type: Option<char> = None;
+    // `-maxdepth N`：旧实现不认识该选项，会把后面的数字当成起始路径，
+    // 于是 `find . -maxdepth 1 -name '*x*'` 会去遍历整个盘。
+    let mut max_depth: usize = 64;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "-name" || args[i] == "-iname" {
-            if i + 1 < args.len() { pattern = Some(args[i + 1].clone()); i += 2; continue; }
+        let a = &args[i];
+        if a == "-name" || a == "-iname" {
+            if i + 1 >= args.len() {
+                return Output::err(format!("find: {} 需要参数", a));
+            }
+            pattern = Some(args[i + 1].clone());
+            i += 2;
+            continue;
         }
-        if args[i] == "-type" { i += 2; continue; }
-        if !args[i].starts_with('-') && pattern.is_none() { root = args[i].clone(); i += 1; continue; }
+        if a == "-type" {
+            if i + 1 >= args.len() {
+                return Output::err("find: -type 需要参数（d/f/l）");
+            }
+            let t = args[i + 1].trim();
+            if t.len() != 1 {
+                return Output::err(format!("find: -type 的参数无效 '{}'", t));
+            }
+            entry_type = Some(t.chars().next().unwrap_or('f'));
+            i += 2;
+            continue;
+        }
+        if a == "-maxdepth" || a == "-mindepth" {
+            if i + 1 >= args.len() {
+                return Output::err(format!("find: {} 需要参数", a));
+            }
+            let n: usize = match args[i + 1].trim().parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    return Output::err(format!("find: {} 的参数无效 '{}'", a, args[i + 1]))
+                }
+            };
+            if a == "-maxdepth" {
+                max_depth = n;
+            }
+            i += 2;
+            continue;
+        }
+        // 其它以 '-' 开头的选项：连同其可能的参数一起跳过，绝不当作路径。
+        // 这是上面「误扫整盘」问题的根因——未知选项必须被识别为选项。
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        // 第一个非选项参数是起始路径。
+        if i == 0 || root == "." {
+            root = a.clone();
+            i += 1;
+            continue;
+        }
         i += 1;
     }
     let pat = match pattern { Some(p) => p, None => "*".to_string() };
     let start = ctx.resolve(&root);
     let mut result = String::new();
-    walk_find(&start, &pat, &mut result);
+    walk_find(&start, &pat, entry_type, max_depth, &mut result);
     Output::ok(result)
 }
 
-fn walk_find(dir: &Path, pattern: &str, out: &mut String) {
-    walk_find_inner(dir, pattern, out, 0);
+fn walk_find(
+    dir: &Path,
+    pattern: &str,
+    entry_type: Option<char>,
+    max_depth: usize,
+    out: &mut String,
+) {
+    walk_find_inner(dir, pattern, entry_type, max_depth, out, 0);
 }
 
 /// 递归遍历目录（`find` 的实现）。
@@ -792,24 +1155,44 @@ fn walk_find(dir: &Path, pattern: &str, out: &mut String) {
 /// - 限制递归深度，避免超深目录把调用栈撑爆；
 /// - 不进入符号链接 / 目录联接（junction）：它们可以指回上层目录，
 ///   不做拦截会陷入无限递归直到栈溢出。
-fn walk_find_inner(dir: &Path, pattern: &str, out: &mut String, depth: usize) {
-    const MAX_DEPTH: usize = 64;
-    if depth > MAX_DEPTH {
+fn walk_find_inner(
+    dir: &Path,
+    pattern: &str,
+    entry_type: Option<char>,
+    max_depth: usize,
+    out: &mut String,
+    depth: usize,
+) {
+    const HARD_LIMIT: usize = 64;
+    let limit = max_depth.min(HARD_LIMIT);
+    if depth >= limit {
         return;
     }
     let entries = match fs::read_dir(dir) { Ok(e) => e, Err(_) => return };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if glob_match(&name, pattern) {
-            out.push_str(&to_posix(&path));
-            out.push('\n');
-        }
         let is_link = fs::symlink_metadata(&path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(true);
-        if !is_link && path.is_dir() {
-            walk_find_inner(&path, pattern, out, depth + 1);
+        // 用 symlink_metadata 判定，避免把指向目录的符号链接当成目录。
+        let meta_is_dir = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        let matches_type = match entry_type {
+            None => true,
+            Some('d') => meta_is_dir,
+            Some('f') => !meta_is_dir && !is_link,
+            Some('l') => is_link,
+            // 其它类型字母（b/c/p/s）在 Windows 上没有意义，按不匹配处理。
+            Some(_) => false,
+        };
+        if matches_type && glob_match(&name, pattern) {
+            out.push_str(&to_posix(&path));
+            out.push('\n');
+        }
+        if !is_link && meta_is_dir {
+            walk_find_inner(&path, pattern, entry_type, max_depth, out, depth + 1);
         }
     }
 }
@@ -1009,6 +1392,719 @@ fn cmd_env(args: &[String], ctx: &Context) -> Output {
         };
     }
     Output::ok(ctx.env.all().iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("\n"))
+}
+
+fn cmd_history(args: &[String], ctx: &mut Context) -> Output {
+    // 无参数：列出全部历史。
+    if args.is_empty() {
+        return Output::ok(
+            ctx.history
+                .iter()
+                .enumerate()
+                .map(|(i, h)| format!("{:>5}  {}", i + 1, h))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            // 清空内存历史，同时把历史文件清空，避免下次启动又加载回来。
+            "-c" => {
+                ctx.history.clear();
+                if let Ok(home) = std::env::var("USERPROFILE") {
+                    let path = Path::new(&home).join(".wren_history");
+                    let _ = fs::write(&path, b"");
+                }
+                return Output::ok("");
+            },
+            // 删除指定序号的一条历史。
+            "-d" => {
+                if let Some(n) = args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                    if n >= 1 && n <= ctx.history.len() {
+                        ctx.history.remove(n - 1);
+                    } else {
+                        return Output::err(format!("history: 序号 '{}' 超出范围", n));
+                    }
+                    i += 2;
+                    continue;
+                }
+                return Output::err("history: -d 需要序号");
+            },
+            // `history N`：只显示最近 N 条。
+            _ => {
+                if let Ok(n) = a.parse::<usize>() {
+                    let start = ctx.history.len().saturating_sub(n);
+                    return Output::ok(
+                        ctx.history
+                            .iter()
+                            .enumerate()
+                            .skip(start)
+                            .map(|(idx, h)| format!("{:>5}  {}", idx + 1, h))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                return Output::err(format!("history: 无法识别的参数 '{}'", a));
+            },
+        }
+    }
+    Output::ok("")
+}
+
+/// `source` / `.`：在当前 shell 上下文中执行脚本文件。
+///
+/// 与直接运行脚本的区别是会共享当前 cwd、变量与别名（与 bash 一致）。
+/// 支持把额外参数作为位置参数传入，供脚本内 `$1` 使用。
+fn cmd_source(args: &[String], ctx: &mut Context) -> Output {
+    let Some(file) = args.first() else {
+        return Output::err("source: 缺少文件名");
+    };
+    let path = ctx.resolve(file);
+    if !path.is_file() {
+        return Output::err(format!("source: {}: 文件不存在", file));
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return Output::err(format!("source: {}: {}", file, e)),
+    };
+
+    // 保存并替换位置参数，脚本结束后恢复（与 bash 的 source 一致）。
+    let saved = ctx.positional.clone();
+    if args.len() > 1 {
+        ctx.positional = args[1..].to_vec();
+    }
+
+    let mut err = String::new();
+    let mut last_code = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        // 跳过空行与注释；shebang 也跳过。
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // 裸赋值 `NAME=value`（无 export）：bash 的 source 会把变量留在当前 shell，
+        // 这里也要支持，否则脚本里的普通变量赋值全部丢失。
+        if let Some((name, value)) = parse_plain_assignment(line) {
+            ctx.env.set(&name, &value);
+            continue;
+        }
+        // 在当前上下文执行（cwd / export 生效）。
+        let expanded = expand_positional(line, &ctx.positional);
+        let mut sub = ctx.clone();
+        match crate::parser::parse(&expanded, &sub.env) {
+            Ok(parsed) => {
+                if parsed.pipelines.is_empty() {
+                    continue;
+                }
+                if crate::executor::execute_line(&parsed, &mut sub) == Flow::Exit {
+                    break;
+                }
+                last_code = sub.env.last_status();
+            },
+            Err(e) => {
+                err.push_str(&format!("source: {}: {}\n", file, e));
+            },
+        }
+        // 回写状态（execute_line 可能改了 cwd / 环境变量 / 别名）。
+        let saved_pos = ctx.positional.clone();
+        let saved_hist = std::mem::take(&mut ctx.history);
+        *ctx = sub;
+        ctx.history = saved_hist;
+        ctx.positional = saved_pos;
+    }
+
+    ctx.positional = saved;
+    Output {
+        stdout: String::new(),
+        stderr: err,
+        code: last_code,
+        flow: Flow::Continue,
+        raw: true,
+    }
+}
+
+/// `NAME=value` 形式的裸赋值（不带 export）。返回 (名字, 值)。
+fn parse_plain_assignment(line: &str) -> Option<(String, String)> {
+    let eq = line.find('=')?;
+    let name = &line[..eq];
+    if name.is_empty() {
+        return None;
+    }
+    // 名字必须是合法标识符，排除 `a == b`、`--opt=val` 等。
+    if !name
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphabetic() || c == '_')
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let mut value = line[eq + 1..].trim().to_string();
+    // 去掉成对引号
+    if value.len() >= 2 {
+        let bytes: Vec<char> = value.chars().collect();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            value = bytes[1..bytes.len() - 1].iter().collect();
+        }
+    }
+    Some((name.to_string(), value))
+}
+
+/// 把脚本里的 `$1`、`$2`、`$@`、`$#` 替换为位置参数。
+fn expand_positional(line: &str, positional: &[String]) -> String {
+    if !line.contains('$') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            out.push(chars[i]);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '@' {
+                out.push_str(&positional.join(" "));
+                i += 2;
+                continue;
+            }
+            if next == '#' {
+                out.push_str(&positional.len().to_string());
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                let n = next.to_digit(10).unwrap_or(0) as usize;
+                if n == 0 {
+                    // $0：脚本自身路径，这里退化为 "wren"。
+                    out.push_str("wren");
+                } else if let Some(v) = positional.get(n - 1) {
+                    out.push_str(v);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `printf`：支持 %s %d %x %X %o %c %f %% 与反斜杠转义。
+fn cmd_printf(args: &[String]) -> Output {
+    let Some(format) = args.first() else {
+        return Output::err("printf: 缺少格式字符串");
+    };
+    let values = &args[1..];
+    let mut out = String::new();
+    let chars: Vec<char> = format.chars().collect();
+    let mut i = 0;
+    let mut arg_idx = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            i += 1;
+            match chars[i] {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                '0' => out.push('\0'),
+                'a' => out.push('\x07'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                'v' => out.push('\x0b'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                },
+            }
+            i += 1;
+            continue;
+        }
+        if c != '%' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // 解析 %[flags][width][.prec]conv
+        i += 1;
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        if chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let spec_start = i;
+        // 跳过标志/宽度/精度，取出转换字符
+        while i < chars.len() && !chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            out.push('%');
+            out.push_str(&chars[spec_start..].iter().collect::<String>());
+            break;
+        }
+        let conv = chars[i];
+        let spec: String = chars[spec_start..i].iter().collect();
+        i += 1;
+
+        let arg = values.get(arg_idx);
+        if conv != '%' {
+            arg_idx += 1;
+        }
+        let text = arg.map(|s| s.as_str()).unwrap_or("");
+
+        match conv {
+            's' => out.push_str(&apply_width(&spec, text, false)),
+            'c' => {
+                let ch = text.chars().next().unwrap_or('\0');
+                out.push_str(&apply_width(&spec, &ch.to_string(), false));
+            },
+            'd' | 'i' => {
+                let n = parse_printf_int(text);
+                out.push_str(&apply_width(&spec, &n.to_string(), true));
+            },
+            'x' => {
+                let n = parse_printf_int(text);
+                out.push_str(&apply_width(&spec, &format!("{:x}", n), true));
+            },
+            'X' => {
+                let n = parse_printf_int(text);
+                out.push_str(&apply_width(&spec, &format!("{:X}", n), true));
+            },
+            'o' => {
+                let n = parse_printf_int(text);
+                out.push_str(&apply_width(&spec, &format!("{:o}", n), true));
+            },
+            'u' => {
+                let n = parse_printf_int(text);
+                out.push_str(&apply_width(&spec, &format!("{}", n as u64), true));
+            },
+            'f' | 'g' | 'e' => {
+                let f: f64 = text.trim().parse().unwrap_or(0.0);
+                out.push_str(&apply_width(&spec, &format!("{:.6}", f).trim_end_matches('0').trim_end_matches('.').to_string(), true));
+            },
+            // 未知转换：原样输出，避免静默丢字符。
+            other => {
+                out.push('%');
+                out.push_str(&spec);
+                out.push(other);
+            },
+        }
+    }
+    Output::ok(out)
+}
+
+fn parse_printf_int(text: &str) -> i64 {
+    let t = text.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).unwrap_or(0);
+    }
+    if let Some(ch) = t.strip_prefix('\'') {
+        // printf "%d" "'A" → 65（与 bash 一致）
+        return ch.chars().next().map(|c| c as i64).unwrap_or(0);
+    }
+    t.parse::<i64>().unwrap_or(0)
+}
+
+/// 应用宽度与左对齐标志（例如 `%-5s`、`%05d`）。
+fn apply_width(spec: &str, text: &str, numeric: bool) -> String {
+    let left_align = spec.starts_with('-');
+    let zero_pad = numeric && !left_align && spec.contains('0');
+    let width_str: String = spec.chars().filter(|c| c.is_ascii_digit()).collect();
+    let width: usize = width_str.parse().unwrap_or(0);
+    if width == 0 || text.chars().count() >= width {
+        return text.to_string();
+    }
+    let pad_char = if zero_pad { '0' } else { ' ' };
+    let pad = width - text.chars().count();
+    if left_align {
+        format!("{}{}", text, " ".repeat(pad))
+    } else if zero_pad {
+        // 负数时把 0 插在符号后面。
+        if let Some(rest) = text.strip_prefix('-') {
+            format!("-{}{}", "0".repeat(pad), rest)
+        } else {
+            format!("{}{}", "0".repeat(pad), text)
+        }
+    } else {
+        format!("{}{}", pad_char.to_string().repeat(pad), text)
+    }
+}
+
+/// `test` / `[` 的公共实现。
+///
+/// `resolve` 用于把 POSIX 风格路径（`/tmp/x`、`~/x`）转成真实路径，
+/// 否则 `test -f /tmp/x` 会误判为不存在。
+fn test_eval(args: &[String], resolve: &dyn Fn(&str) -> PathBuf) -> bool {
+    // 简化但覆盖常用的形式：
+    //   test 字符串           → 非空为真
+    //   test -n/-z 字符串     → 长度判断
+    //   test -e/-f/-d/-r/-w/-x 路径
+    //   test a = b / a != b   → 字符串比较
+    //   test a -eq/-ne/-lt/-le/-gt/-ge b → 数值比较
+    //   ! expr                → 取反
+    //   expr -a expr / expr -o expr → 与/或（左结合，暂不支持括号嵌套）
+    if args.is_empty() {
+        return false;
+    }
+
+    // 处理 -o / -a（优先级：-o 低于 -a）
+    if let Some(pos) = args.iter().position(|a| a == "-o") {
+        let (l, r) = args.split_at(pos);
+        return test_eval(l, resolve) || test_eval(&r[1..], resolve);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "-a") {
+        let (l, r) = args.split_at(pos);
+        return test_eval(l, resolve) && test_eval(&r[1..], resolve);
+    }
+    if args[0] == "!" {
+        return !test_eval(&args[1..], resolve);
+    }
+
+    match args.len() {
+        1 => !args[0].is_empty(),
+        2 => {
+            let (op, operand) = (args[0].as_str(), args[1].as_str());
+            let path = resolve(operand);
+            match op {
+                "-n" => !operand.is_empty(),
+                "-z" => operand.is_empty(),
+                "-e" => path.exists(),
+                "-f" => path.is_file(),
+                "-d" => path.is_dir(),
+                "-r" | "-w" => path.exists(),
+                "-x" => path.is_file(),
+                "-s" => fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false),
+                _ => false,
+            }
+        },
+        3 => {
+            let (a, op, b) = (args[0].as_str(), args[1].as_str(), args[2].as_str());
+            match op {
+                "=" | "==" => a == b,
+                "!=" => a != b,
+                "<" => a < b,
+                ">" => a > b,
+                "-nt" => {
+                    let (pa, pb) = (resolve(a), resolve(b));
+                    match (fs::metadata(&pa), fs::metadata(&pb)) {
+                        (Ok(ma), Ok(mb)) => match (ma.modified(), mb.modified()) {
+                            (Ok(ta), Ok(tb)) => ta > tb,
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                },
+                "-ot" => {
+                    let (pa, pb) = (resolve(a), resolve(b));
+                    match (fs::metadata(&pa), fs::metadata(&pb)) {
+                        (Ok(ma), Ok(mb)) => match (ma.modified(), mb.modified()) {
+                            (Ok(ta), Ok(tb)) => ta < tb,
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                },
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                    let x: i64 = a.trim().parse().unwrap_or(0);
+                    let y: i64 = b.trim().parse().unwrap_or(0);
+                    match op {
+                        "-eq" => x == y,
+                        "-ne" => x != y,
+                        "-lt" => x < y,
+                        "-le" => x <= y,
+                        "-gt" => x > y,
+                        _ => x >= y,
+                    }
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn cmd_test(args: &[String], ctx: &Context) -> Output {
+    let resolve = |p: &str| ctx.resolve(p);
+    let ok = test_eval(args, &resolve);
+    Output::code(if ok { 0 } else { 1 })
+}
+
+/// `[` 形式：必须以 `]` 结尾（GNU 行为），否则报错。
+fn cmd_test_bracket(args: &[String], ctx: &Context) -> Output {
+    if args.last().map(|s| s.as_str()) != Some("]") {
+        return Output::err("[ : 缺少结尾的 ']'");
+    }
+    let inner = &args[..args.len() - 1];
+    let resolve = |p: &str| ctx.resolve(p);
+    let ok = test_eval(inner, &resolve);
+    Output::code(if ok { 0 } else { 1 })
+}
+
+/// `read`：从标准输入读一行到变量（支持 `-p` 提示、`-r` 禁用转义）。
+///
+/// 注意：交互模式下 stdin 已被 rustyline 接管，此命令主要用于脚本/管道。
+fn cmd_read(args: &[String], ctx: &mut Context) -> Output {
+    let mut prompt: Option<String> = None;
+    let mut raw = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => {
+                if let Some(p) = args.get(i + 1) {
+                    prompt = Some(p.clone());
+                }
+                i += 2;
+            },
+            "-r" => {
+                raw = true;
+                i += 1;
+            },
+            other if other.starts_with('-') => {
+                i += 1;
+            },
+            other => {
+                names.push(other.to_string());
+                i += 1;
+            },
+        }
+    }
+    if names.is_empty() {
+        names.push("REPLY".into());
+    }
+    if let Some(p) = &prompt {
+        print!("{}", p);
+        let _ = std::io::stdout().flush();
+    }
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => return Output::code(1), // EOF
+        Ok(_) => {},
+        Err(e) => return Output::err(format!("read: {}", e)),
+    }
+    let mut value = line.trim_end_matches(['\n', '\r']).to_string();
+    if !raw {
+        // 处理 `\` 续行与常见转义
+        value = value.replace("\\n", "\n").replace("\\t", "\t");
+    }
+    // 按空白拆分到多个变量：最后一个变量接收剩余部分。
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if names.len() == 1 {
+        ctx.env.set(&names[0], parts.join(" ").as_str());
+    } else {
+        for (idx, name) in names.iter().enumerate() {
+            let v = if idx + 1 == names.len() {
+                parts.get(idx..).map(|s| s.join(" ")).unwrap_or_default()
+            } else {
+                parts.get(idx).copied().unwrap_or("").to_string()
+            };
+            ctx.env.set(name, &v);
+        }
+    }
+    Output::ok("")
+}
+
+/// `eval`：把参数拼接成一条命令重新执行（在同一个上下文里）。
+fn cmd_eval(args: &[String], ctx: &mut Context) -> Output {
+    if args.is_empty() {
+        return Output::ok("");
+    }
+    let joined = args.join(" ");
+    match crate::parser::parse(&joined, &ctx.env) {
+        Ok(parsed) => {
+            if parsed.pipelines.is_empty() {
+                return Output::ok("");
+            }
+            // execute_line 会直接打印输出，这里返回空以重复。
+            let flow = crate::executor::execute_line(&parsed, ctx);
+            Output {
+                stdout: String::new(),
+                stderr: String::new(),
+                code: ctx.env.last_status(),
+                flow,
+                raw: true,
+            }
+        },
+        Err(e) => Output::err(format!("eval: {}", e)),
+    }
+}
+
+/// `set`：目前只支持设置位置参数（`set -- a b c`）与列出变量。
+fn cmd_set(args: &[String], ctx: &mut Context) -> Output {
+    if args.is_empty() {
+        // 无参数时列出所有变量（与 bash 类似，便于调试）。
+        let mut pairs = ctx.env.all();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut s = String::new();
+        for (k, v) in pairs {
+            s.push_str(&format!("{}={}\n", k, v));
+        }
+        return Output::ok(s);
+    }
+    let rest: Vec<String> = if args[0] == "--" {
+        args[1..].to_vec()
+    } else {
+        args.to_vec()
+    };
+    ctx.positional = rest;
+    Output::ok("")
+}
+
+/// `shift [N]`：丢弃前 N 个位置参数。
+fn cmd_shift(args: &[String], ctx: &mut Context) -> Output {
+    let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(1);
+    if n > ctx.positional.len() {
+        return Output::err("shift: 位置参数不足");
+    }
+    ctx.positional.drain(..n);
+    Output::ok("")
+}
+
+/// 解析 `%N` / `N` 形式的作业号。
+fn parse_job_id(args: &[String]) -> Result<usize, String> {
+    let raw = args.first().ok_or_else(|| "缺少作业号（例如 %1）".to_string())?;
+    let text = raw.strip_prefix('%').unwrap_or(raw);
+    text.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("无效的作业号: {raw}"))
+}
+
+fn cmd_jobs(args: &[String], ctx: &mut Context) -> Output {
+    if !args.is_empty() {
+        return Output::err("jobs: 不支持参数（当前只支持列出全部作业）");
+    }
+    let text = ctx.jobs.render();
+    if text.is_empty() {
+        // bash 在无作业时输出空，这里保持一致但不报错。
+        Output::ok("")
+    } else {
+        Output::ok(text)
+    }
+}
+
+fn cmd_fg(args: &[String], ctx: &mut Context) -> Output {
+    // 不带宽度的 fg 取最近的作业；作业表按 id 升序，取最后一个即为最近创建的。
+    let id = match args.first() {
+        Some(_) => match parse_job_id(args) {
+            Ok(id) => id,
+            Err(e) => return Output::err(format!("fg: {e}")),
+        },
+        None => match ctx.jobs.last_id() {
+            Some(id) => id,
+            None => return Output::err("fg: 当前没有后台作业"),
+        },
+    };
+    match ctx.jobs.foreground(id) {
+        Ok((code, output)) => {
+            // 输出在等待结束后一次性回放；raw 保证不额外补换行。
+            let mut text = output;
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let mut out = Output::ok(text);
+            out.code = code;
+            out
+        },
+        Err(e) => Output::err(e),
+    }
+}
+
+fn cmd_bg(args: &[String], ctx: &mut Context) -> Output {
+    let id = match args.first() {
+        Some(_) => match parse_job_id(args) {
+            Ok(id) => id,
+            Err(e) => return Output::err(format!("bg: {e}")),
+        },
+        None => match ctx.jobs.last_id() {
+            Some(id) => id,
+            None => return Output::err("bg: 当前没有后台作业"),
+        },
+    };
+    match ctx.jobs.background(id) {
+        Ok(msg) => Output::ok(msg),
+        Err(e) => Output::err(e),
+    }
+}
+
+fn cmd_kill(args: &[String], ctx: &mut Context) -> Output {
+    if args.is_empty() {
+        return Output::err("kill: 缺少目标（作业号 %N 或 PID）");
+    }
+    let mut out = String::new();
+    let mut failed = false;
+    for raw in args {
+        if let Some(job) = raw.strip_prefix('%') {
+            let id = match job.trim().parse::<usize>() {
+                Ok(id) => id,
+                Err(_) => {
+                    out.push_str(&format!("kill: 无效的作业号: {raw}\n"));
+                    failed = true;
+                    continue;
+                },
+            };
+            match ctx.jobs.kill(id) {
+                Ok(msg) => out.push_str(&format!("{msg}\n")),
+                Err(e) => {
+                    out.push_str(&format!("{e}\n"));
+                    failed = true;
+                },
+            }
+            continue;
+        }
+        // 直接给 PID：用系统命令结束，避免自己实现进程句柄的跨平台细节。
+        let pid = match raw.trim().parse::<u32>() {
+            Ok(p) => p,
+            Err(_) => {
+                out.push_str(&format!("kill: 无效的 PID: {raw}\n"));
+                failed = true;
+                continue;
+            },
+        };
+        #[cfg(windows)]
+        let status = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        match status {
+            Ok(s) if s.success() => out.push_str(&format!("已结束进程 {pid}\n")),
+            _ => {
+                out.push_str(&format!("kill: 无法结束进程 {pid}（可能已退出或权限不足）\n"));
+                failed = true;
+            },
+        }
+    }
+    if failed {
+        let mut o = Output::err(out);
+        o.code = 1;
+        o
+    } else {
+        Output::ok(out)
+    }
 }
 
 fn cmd_which(args: &[String], ctx: &Context) -> Output {

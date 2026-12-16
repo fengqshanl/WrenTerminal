@@ -3,11 +3,27 @@
 //! 这里不依赖任何第三方 crate，保持 Wren 单文件、零运行时依赖的特点。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// 正在等待前台子进程的嵌套层数。>0 时 Wren 自己吞掉 Ctrl+C/Break，
 /// 让信号只作用于子进程（子进程与 Wren 共享控制台，会各自收到广播）。
 static CTRL_C_SUPPRESS: AtomicI32 = AtomicI32::new(0);
+
+/// `tail -f` 等需要自行响应 Ctrl+C 的长时间循环使用。
+/// 控制处理器收到 Ctrl+C 时置位，循环轮询该标志后退出。
+static CTRL_C_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Ctrl+C 是否已被按下（用于 `tail -f` 这类纯 Rust 长循环）。
+///
+/// 读取后不清除，便于循环里多次检查；重新进入循环前调用 [`reset_ctrl_c`]。
+pub fn ctrl_c_pressed() -> bool {
+    CTRL_C_FLAG.load(Ordering::SeqCst)
+}
+
+/// 清除 Ctrl+C 标记。
+pub fn reset_ctrl_c() {
+    CTRL_C_FLAG.store(false, Ordering::SeqCst);
+}
 
 /// 注册一次控制台 Ctrl 处理器。
 ///
@@ -26,6 +42,13 @@ fn should_swallow_ctrl(ctrl_type: u32, suppress_count: i32) -> bool {
 /// 控制台 Ctrl 回调（模块级函数，避免嵌套 extern fn 的函数指针）。
 #[cfg(windows)]
 extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        // 无论是否在被抑制状态，都记下「用户按过 Ctrl+C」，
+        // 供 tail -f 这类自己实现循环的逻辑检查。
+        CTRL_C_FLAG.store(true, Ordering::SeqCst);
+    }
     if should_swallow_ctrl(ctrl_type, CTRL_C_SUPPRESS.load(Ordering::SeqCst)) {
         1 // TRUE：本进程已处理，不要按默认行为退出
     } else {
@@ -210,7 +233,9 @@ pub fn is_elevated() -> bool {
 /// 把子进程输出的字节解码为字符串。
 ///
 /// Windows 控制台程序重定向输出时通常是 UTF-8，但少数程序会写 UTF-16LE；
-/// 这里对 BOM 和常见的 UTF-16LE 特征做一次兼容。
+/// 另有相当多系统命令（ping、ipconfig、tasklist 等）按**系统代码页**（简体
+/// 中文 Windows 是 936/GBK）写中文。直接 `from_utf8_lossy` 会变成一屏乱码，
+/// 因此这里依次尝试：UTF-16LE（BOM 或高位字节全 0）→ UTF-8 → 系统代码页。
 pub fn decode_console_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return decode_utf16le(&bytes[2..]);
@@ -219,7 +244,67 @@ pub fn decode_console_bytes(bytes: &[u8]) -> String {
         // ASCII 居多的 UTF-16LE 输出，每个高位字节都是 0。
         return decode_utf16le(bytes);
     }
-    String::from_utf8_lossy(bytes).to_string()
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    // 不是合法 UTF-8：按系统代码页（OEM，其次 ANSI）转一次。
+    decode_with_code_page(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string())
+}
+
+/// 用系统 OEM / ANSI 代码页把字节转换为字符串（仅 Windows 有效）。
+#[cfg(windows)]
+fn decode_with_code_page(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    const CP_OEMCP: u32 = 1; // 控制台程序的默认输出代码页
+    const CP_ACP: u32 = 0;   // 少量程序按 ANSI 代码页输出
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return None;
+    }
+    for cp in [CP_OEMCP, CP_ACP] {
+        unsafe {
+            let needed = MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed <= 0 {
+                continue;
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written > 0 {
+                return Some(String::from_utf16_lossy(&wide[..written as usize]));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn decode_with_code_page(_bytes: &[u8]) -> Option<String> {
+    None
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
