@@ -12,7 +12,7 @@
 
 ---
 
-## 0.3.3 更新
+## 0.4.0 更新
 
 ### Shell 内核
 
@@ -94,7 +94,7 @@ echo "ls -la" | .\target\release\wren.exe --batch
  \ \_/ / | |_) | |_____| | | \ |
   \___/  |____/          |_|  \_
 
- Wren v0.3.3  — A lightweight Linux-style shell for Windows
+ Wren v0.4.0  — A lightweight Linux-style shell for Windows
  欢迎, zhangzhe ! 输入 help 查看可用命令，exit 退出。
  提示: 支持管道 | · 重定向 > >> < · 变量 $VAR · 历史 ↑/↓ · 补全 Tab
 
@@ -401,8 +401,9 @@ cargo run --release --example make_icon -- installer/staging/wren.ico .workbuddy
 cargo test
 ```
 
-当前包含解析器、路径转换、拼音用户名映射、winget 表格解析、`sudo` 参数解析、
-`ip` / `ps` / `kill` / `ping` 参数翻译、更新缓存与版本比较、Git Bash 后备等单元测试，全部通过。
+当前包含 133 个单元测试：解析器、路径转换、拼音用户名映射、winget 表格解析、`sudo` 参数解析、
+`ip` / `ps` / `kill` / `ping` 参数翻译、更新缓存与版本比较、Git Bash 后备与 shell 引号转义、
+算术展开、作业表、分屏几何与分屏状态映射、终端配色与统计解析等，全部通过。
 
 ---
 
