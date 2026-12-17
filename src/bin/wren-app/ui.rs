@@ -13,30 +13,89 @@ use eframe::egui::{
     Sense, Stroke, Vec2, Widget,
 };
 
-pub const BG: Color32 = Color32::from_rgb(8, 12, 20);
-pub const PANEL: Color32 = Color32::from_rgb(10, 16, 26);
-pub const CARD: Color32 = Color32::from_rgb(17, 26, 41);
-pub const CARD_ALT: Color32 = Color32::from_rgb(14, 22, 36);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(22, 34, 52);
-pub const BORDER: Color32 = Color32::from_rgb(30, 45, 68);
-pub const TEXT: Color32 = Color32::from_rgb(214, 226, 240);
-pub const DIM: Color32 = Color32::from_rgb(126, 143, 166);
-pub const ACCENT: Color32 = Color32::from_rgb(61, 220, 151);
+// ---- 表面色：随主题变化 ----
+//
+// 这些颜色本来都是 `const`，导致切换终端主题后标签栏、状态栏、对话框
+// 仍是固定的深蓝，与终端内容割裂。改成全局可变状态后，
+// `apply_style_for` 一次性刷新，所有自绘部件同步跟随。
+// 语义色（AMBER / RED / BLUE）是告警与链接用的，故意不跟随主题。
+static SURFACE: std::sync::RwLock<UiColors> =
+    std::sync::RwLock::new(UiColors::DEFAULT);
+
+/// 当前界面配色快照。
+pub fn ui_colors() -> UiColors {
+    // 读锁中毒说明更新配色时另一个线程 panic 过；此时回退默认色，
+    // 不能让整个界面因为取色而 panic。
+    match SURFACE.read() {
+        Ok(g) => *g,
+        Err(_) => UiColors::DEFAULT,
+    }
+}
+
+/// 刷新界面配色。仅由 `apply_style_for` 调用。
+fn set_ui_colors(colors: UiColors) {
+    if let Ok(mut g) = SURFACE.write() {
+        *g = colors;
+    }
+}
+
+pub fn bg_color() -> Color32 {
+    ui_colors().bg
+}
+pub fn panel_color() -> Color32 {
+    ui_colors().panel
+}
+pub fn card_color() -> Color32 {
+    ui_colors().card
+}
+pub fn card_alt_color() -> Color32 {
+    ui_colors().card_alt
+}
+pub fn card_hover_color() -> Color32 {
+    ui_colors().card_hover
+}
+pub fn border_color() -> Color32 {
+    ui_colors().border
+}
+pub fn text_color() -> Color32 {
+    ui_colors().text
+}
+pub fn dim_color() -> Color32 {
+    ui_colors().dim
+}
+pub fn accent_color() -> Color32 {
+    ui_colors().accent
+}
 pub const BLUE: Color32 = Color32::from_rgb(90, 169, 255);
 pub const AMBER: Color32 = Color32::from_rgb(255, 180, 84);
 pub const RED: Color32 = Color32::from_rgb(255, 107, 107);
-pub const GREEN: Color32 = ACCENT;
-pub const TOAST_BG: Color32 = Color32::from_rgb(30, 42, 60);
+pub const GREEN: Color32 = Color32::from_rgb(61, 220, 151);
+pub fn toast_bg_color() -> Color32 {
+    // 提示条底色跟随卡片色，避免深色主题下出现一块突兀的亮蓝。
+    shade(ui_colors().card, ui_colors().accent, 0.12)
+}
 
 pub fn apply_style(ctx: &egui::Context) {
+    apply_style_for(ctx, "wren");
+}
+
+/// 按指定配色方案重算全部界面样式。
+///
+/// 切换主题时必须重跑一遍：否则 egui 自带控件（输入框、滑块、菜单、
+/// 滚动条）仍是旧配色，与外层深蓝面板割裂。
+pub fn apply_style_for(ctx: &egui::Context, theme_name: &str) {
+    let ui = ui_colors_for(theme_name);
+    // 先写入全局，后面的自绘部件（标签栏、状态栏、对话框）都从这里取色。
+    set_ui_colors(ui);
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL;
-    visuals.window_fill = CARD;
-    visuals.extreme_bg_color = BG;
-    visuals.faint_bg_color = CARD_ALT;
+    visuals.panel_fill = ui.panel;
+    visuals.window_fill = ui.card;
+    visuals.extreme_bg_color = ui.bg;
+    visuals.faint_bg_color = ui.card_alt;
     visuals.hyperlink_color = BLUE;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(61, 220, 151, 70);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(ui.accent.r(), ui.accent.g(), ui.accent.b(), 70);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ui.accent);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_shadow = egui::epaint::Shadow {
@@ -46,22 +105,42 @@ pub fn apply_style(ctx: &egui::Context) {
         color: Color32::from_black_alpha(120),
     };
 
+    // ---- 以下是此前遗漏、会回落到 egui 亮色默认值导致深色下突兀的字段 ----
+    visuals.code_bg_color = shade(ui.bg, Color32::BLACK, 0.25);
+    visuals.window_stroke = Stroke::new(1.0_f32, ui.border);
+    visuals.warn_fg_color = AMBER;
+    visuals.error_fg_color = RED;
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(110),
+    };
+    // 滑块已填充部分跟随强调色，否则深色下几乎看不出进度。
+    visuals.slider_trailing_fill = true;
+    // 文本光标用强调色，便于在深色输入框里定位。
+    visuals.text_cursor.stroke = Stroke::new(2.0_f32, ui.accent);
+    visuals.striped = false;
+    visuals.button_frame = true;
+    visuals.collapsing_header_frame = false;
+
     let w = &mut visuals.widgets;
-    w.noninteractive.bg_fill = PANEL;
-    w.noninteractive.weak_bg_fill = PANEL;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    w.inactive.bg_fill = CARD;
-    w.inactive.weak_bg_fill = CARD;
-    w.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    w.hovered.bg_fill = CARD_HOVER;
-    w.hovered.weak_bg_fill = CARD_HOVER;
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 78, 112));
-    w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    w.active.bg_fill = Color32::from_rgb(28, 44, 66);
-    w.active.weak_bg_fill = Color32::from_rgb(28, 44, 66);
-    w.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    w.noninteractive.bg_fill = ui.panel;
+    w.noninteractive.weak_bg_fill = ui.panel;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, ui.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, ui.text);
+    w.inactive.bg_fill = ui.card;
+    w.inactive.weak_bg_fill = ui.card;
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, ui.border);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, ui.text);
+    w.hovered.bg_fill = ui.card_hover;
+    w.hovered.weak_bg_fill = ui.card_hover;
+    // 悬停描边：从强调色轻度混入边框，避免又是写死的蓝色。
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, shade(ui.border, ui.accent, 0.45));
+    w.hovered.fg_stroke = Stroke::new(1.0_f32, ui.text);
+    w.active.bg_fill = ui.card_hover;
+    w.active.weak_bg_fill = ui.card_hover;
+    w.active.bg_stroke = Stroke::new(1.0_f32, ui.accent);
     w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     ctx.set_visuals(visuals);
@@ -104,6 +183,124 @@ pub fn apply_style(ctx: &egui::Context) {
 
 /// 内置配色方案名列表，供设置面板展示。
 pub const THEME_NAMES: [&str; 4] = ["wren", "default", "solarized-dark", "gruvbox-dark"];
+
+/// 由终端配色派生出的界面层次色。
+///
+/// 界面原本写死一套深蓝色，切换终端主题后对话框、标签栏、输入框仍是深蓝，
+/// 与终端内容明显割裂。这里按终端背景色的色相/明度推出同族色阶，
+/// 让 `.wren` 之外的 solarized / gruvbox 也能自洽。
+#[derive(Debug, Clone, Copy)]
+pub struct UiColors {
+    /// 最外层背景（窗口底色）。
+    pub bg: Color32,
+    /// 面板/状态栏底色。
+    pub panel: Color32,
+    /// 卡片、输入框底色。
+    pub card: Color32,
+    /// 次级卡片底色。
+    pub card_alt: Color32,
+    /// 悬停态。
+    pub card_hover: Color32,
+    /// 边框与分隔线。
+    pub border: Color32,
+    /// 正文文本。
+    pub text: Color32,
+    /// 次要文本。
+    pub dim: Color32,
+    /// 强调色（跟随终端的 green / bright_green）。
+    pub accent: Color32,
+}
+
+impl UiColors {
+    /// 默认深蓝配色，与 `wren` 主题配套，也作为派生失败时的兜底。
+    pub const DEFAULT: Self = Self {
+        bg: Color32::from_rgb(8, 12, 20),
+        panel: Color32::from_rgb(10, 16, 26),
+        card: Color32::from_rgb(17, 26, 41),
+        card_alt: Color32::from_rgb(14, 22, 36),
+        card_hover: Color32::from_rgb(22, 34, 52),
+        border: Color32::from_rgb(30, 45, 68),
+        text: Color32::from_rgb(214, 226, 240),
+        dim: Color32::from_rgb(126, 143, 166),
+        accent: Color32::from_rgb(61, 220, 151),
+    };
+}
+
+/// 在 `base` 上按比例向黑/白混合，用来生成同色系的层次。
+fn shade(base: Color32, toward: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgb(
+        mix(base.r(), toward.r()),
+        mix(base.g(), toward.g()),
+        mix(base.b(), toward.b()),
+    )
+}
+
+fn parse_hex(hex: &str) -> Option<Color32> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// 从终端主题推导界面色阶。
+///
+/// - 背景：终端背景压暗一点，作为窗口最底层
+/// - 面板/卡片：背景逐级提亮，形成层次
+/// - 边框：在卡片色基础上再提亮一档
+/// - 文本：终端前景；次要文本：前景向背景方向压暗
+/// - 强调色：终端 green，如果太暗（如 gruvbox）就取 bright_green
+pub fn ui_colors_for(name: &str) -> UiColors {
+    let theme = terminal_theme_named(name);
+    let p = &theme.palette;
+    let Some(bg) = parse_hex(&p.background) else {
+        return UiColors::DEFAULT;
+    };
+    let Some(fg) = parse_hex(&p.foreground) else {
+        return UiColors::DEFAULT;
+    };
+
+    let black = Color32::BLACK;
+    let white = Color32::WHITE;
+
+    // 背景压暗 35% 作为窗口底，再逐级提亮。
+    let base = shade(bg, black, 0.35);
+    let panel = shade(bg, black, 0.18);
+    let card = shade(bg, white, 0.07);
+    let card_alt = shade(bg, white, 0.03);
+    let card_hover = shade(bg, white, 0.13);
+    let border = shade(bg, white, 0.20);
+
+    // 强调色：优先 green，太暗就退到 bright_green。
+    let accent = parse_hex(&p.green)
+        .map(|g| {
+            let lum = 0.2126 * g.r() as f32 + 0.7152 * g.g() as f32 + 0.0722 * g.b() as f32;
+            if lum < 90.0 {
+                parse_hex(&p.bright_green).unwrap_or(g)
+            } else {
+                g
+            }
+        })
+        .unwrap_or(UiColors::DEFAULT.accent);
+
+    UiColors {
+        bg: base,
+        panel,
+        card,
+        card_alt,
+        card_hover,
+        border,
+        text: fg,
+        // 次要文本：前景向背景压 45%，保证在深色面板上仍有足够对比度。
+        dim: shade(fg, bg, 0.45),
+        accent,
+    }
+}
 
 /// 快捷键速查表，展示在设置面板底部。
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -243,13 +440,13 @@ fn metric(
     color: Color32,
 ) -> egui::Response {
     egui::Frame::NONE
-        .fill(CARD)
+        .fill(card_color())
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(9, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(label).size(10.3).color(DIM));
+                ui.label(RichText::new(label).size(10.3).color(dim_color()));
                 ui.label(RichText::new(value.into()).size(12.0).color(color).strong());
             });
             if let Some(f) = frac {
@@ -272,6 +469,20 @@ fn metric(
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.2, color);
+}
+
+/// 顶部状态栏用的紧凑图标按钮。
+///
+/// 状态栏横向空间宝贵，文字按钮（「详情」「置顶」）会把第一行挤得很杂，
+/// 因此统一用单字符图标 + 悬停提示。选中态用高亮色区分。
+fn icon_button(ui: &mut egui::Ui, glyph: &str, color: Color32, tip: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(glyph).size(13.0).color(color))
+            .frame(false)
+            .min_size(Vec2::splat(18.0)),
+    )
+    .on_hover_text(tip)
+    .clicked()
 }
 
 pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
@@ -302,7 +513,6 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
     let wide = screen_w >= 1080.0;
     let error = snap.error.clone();
     let connected = snap.connected;
-    let updated = snap.updated;
 
     let dot = if !has_stats {
         Color32::from_rgb(90, 100, 116)
@@ -331,74 +541,57 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("wren-status")
         .frame(
             egui::Frame::NONE
-                .fill(PANEL)
+                .fill(panel_color())
                 .inner_margin(Margin::symmetric(10, 6))
-                .stroke(Stroke::new(1.0_f32, BORDER)),
+                .stroke(Stroke::new(1.0_f32, border_color())),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new("◆ WREN").size(13.0).color(ACCENT).strong())
-                    .on_hover_text(format!(
-                        "Wren v{} · 本地 / WSL / SSH",
-                        env!("CARGO_PKG_VERSION")
-                    ));
-                badge(ui, badge_text, if is_remote { BLUE } else { ACCENT });
+                // 第一行只保留「这是什么会话」的最小信息，把版面让给下面的电脑状态指标。
+                badge(ui, badge_text, if is_remote { BLUE } else { accent_color() });
                 status_dot(ui, dot);
                 ui.label(
                     RichText::new(format::shorten(&host, 30))
-                        .size(13.5)
-                        .color(TEXT)
+                        .size(12.5)
+                        .color(text_color())
                         .strong(),
                 )
-                .on_hover_text(format!("{target}\n{}", snap.os));
+                .on_hover_text(format!(
+                    "{} · {}\nWren v{} · 本地 / WSL / SSH",
+                    target,
+                    snap.os,
+                    env!("CARGO_PKG_VERSION")
+                ));
                 if wide {
                     ui.label(
                         RichText::new(format::shorten(&os, 34))
                             .size(10.8)
-                            .color(DIM),
+                            .color(dim_color()),
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("＋ 连接").size(11.5).color(ACCENT),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("新建本地 / WSL / SSH 连接  (Ctrl+Shift+N)")
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // 图标按钮：文字标签会让这一行显得杂乱，改用符号 + tooltip。
+                    if icon_button(ui, "＋", accent_color(), "新建本地 / WSL / SSH 连接  (Ctrl+Shift+N)") {
                         open_connect = true;
                     }
-                    if ui
-                        .selectable_label(
-                            details_open,
-                            RichText::new("详情").size(11.5),
-                        )
-                        .on_hover_text("展开/收起系统详情  (F12)")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        "◫",
+                        if details_open { accent_color() } else { dim_color() },
+                        "展开/收起系统详情  (F12)",
+                    ) {
                         toggle_details = true;
                     }
-                    if ui
-                        .selectable_label(
-                            always_on_top,
-                            RichText::new("置顶").size(11.5),
-                        )
-                        .on_hover_text("窗口保持在最前")
-                        .clicked()
-                    {
+                    if icon_button(ui, if always_on_top { "◉" } else { "○" }, if always_on_top { accent_color() } else { dim_color() }, "窗口保持在最前") {
                         toggle_top = true;
                     }
-                    ui.label(RichText::new(format::clock()).size(12.0).color(TEXT));
-                    if is_remote || !has_stats {
+                    ui.label(RichText::new(format::clock()).size(11.5).color(dim_color()));
+                    // 只在异常/离线时才占用版面提示，正常时不打扰。
+                    if error.is_some() || !has_stats {
                         ui.label(
-                            RichText::new(format!("{} · {}", state_text, format::age(updated)))
-                                .size(10.3)
-                                .color(dot),
+                            RichText::new(state_text).size(10.3).color(dot),
                         );
                     }
                 });
@@ -473,7 +666,7 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                 .map(|l| format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2]))
                                 .unwrap_or_else(|| "—".into()),
                             None,
-                            TEXT,
+                            text_color(),
                         );
                         metric(
                             ui,
@@ -484,20 +677,20 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                 "—".into()
                             },
                             None,
-                            TEXT,
+                            text_color(),
                         );
                         if is_remote && has_stats {
-                            metric(ui, "时延", format::latency(snap.latency), None, TEXT);
+                            metric(ui, "时延", format::latency(snap.latency), None, text_color());
                         }
                         if snap.processes > 0 {
-                            metric(ui, "进程", snap.processes.to_string(), None, TEXT);
+                            metric(ui, "进程", snap.processes.to_string(), None, text_color());
                         }
                     }
                 } else if is_local {
                     ui.label(
                         RichText::new("正在读取系统状态…")
                             .size(11.5)
-                            .color(DIM),
+                            .color(dim_color()),
                     );
                 } else if has_stats {
                     metric(ui, "状态", "正在连接…", None, AMBER);
@@ -530,13 +723,14 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
     let mut move_from_to: Option<(usize, usize)> = None;
     let mut split_at: Option<usize> = None;
     let mut unsplit = false;
+    let mut wsl_redetect = false;
 
     egui::TopBottomPanel::top("wren-tabs")
         .frame(
             egui::Frame::NONE
-                .fill(BG)
+                .fill(bg_color())
                 .inner_margin(Margin::symmetric(8, 3))
-                .stroke(Stroke::new(1.0_f32, BORDER)),
+                .stroke(Stroke::new(1.0_f32, border_color())),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -554,7 +748,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                 let term_title = app.sessions[i].term_title().map(str::to_string);
                                 let (dot, title) = match state {
                                     SessionState::Running => (
-                                        if active { ACCENT } else { DIM },
+                                        if active { accent_color() } else { dim_color() },
                                         raw_title,
                                     ),
                                     SessionState::Exited(_) => (RED, raw_title),
@@ -571,10 +765,10 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                 };
 
                                 let frame_resp = egui::Frame::NONE
-                                    .fill(if active { CARD_HOVER } else { Color32::TRANSPARENT })
+                                    .fill(if active { card_hover_color() } else { Color32::TRANSPARENT })
                                     .corner_radius(CornerRadius::same(6))
                                     .stroke(if active {
-                                        Stroke::new(1.0_f32, BORDER)
+                                        Stroke::new(1.0_f32, border_color())
                                     } else {
                                         Stroke::NONE
                                     })
@@ -601,7 +795,14 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                                     .desired_width(120.0)
                                                     .font(egui::TextStyle::Small),
                                                 );
-                                                edit.request_focus();
+                                                if app.rename_focus_pending {
+                                                    // 只抢一次焦点；每帧抢会让标签按钮点不动。
+                                                    edit.request_focus();
+                                                    app.rename_focus_pending = false;
+                                                } else if !edit.has_focus() {
+                                                    // 焦点被别处拿走（点了终端/别的标签）就当作放弃编辑。
+                                                    app.cancel_rename();
+                                                }
                                                 if ui.input(|inp| {
                                                     inp.key_pressed(egui::Key::Enter)
                                                 }) {
@@ -610,15 +811,13 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                                     inp.key_pressed(egui::Key::Escape)
                                                 }) {
                                                     app.cancel_rename();
-                                                } else if edit.lost_focus() {
-                                                    app.commit_rename();
                                                 }
                                             } else {
                                                 let label = ui.add(
                                                     egui::Button::new(
                                                         RichText::new(tab_label)
                                                             .size(12.0)
-                                                            .color(if active { TEXT } else { DIM }),
+                                                            .color(if active { text_color() } else { dim_color() }),
                                                     )
                                                     .frame(false),
                                                 );
@@ -631,7 +830,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                                 }
                                                 let close_btn = ui.add(
                                                     egui::Button::new(
-                                                        RichText::new("×").size(12.0).color(DIM),
+                                                        RichText::new("×").size(12.0).color(dim_color()),
                                                     )
                                                     .frame(false),
                                                 );
@@ -705,33 +904,81 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                 ui.add_space(2.0);
                             }
 
-                            ui.menu_button(RichText::new("＋").size(15.0).color(ACCENT), |ui| {
+                            ui.menu_button(RichText::new("＋").size(15.0).color(accent_color()), |ui| {
                                 if ui.button("新建本地终端").clicked() {
                                     new_kind = Some(SessionKind::Local);
                                     ui.close_menu();
                                 }
                                 ui.separator();
                                 ui.menu_button("WSL 发行版", |ui| {
-                                    if app.wsl_distros.is_empty() {
-                                        ui.label(RichText::new("尚未检测到发行版").color(DIM));
-                                        if ui.button("检测 WSL…").clicked() {
-                                            open_connect = true;
-                                            ui.close_menu();
+                                    use crate::connect::WslState;
+                                    match &app.wsl_state {
+                                        WslState::Loading => {
+                                            ui.label(
+                                                RichText::new("正在检测 WSL 发行版…")
+                                                    .color(dim_color()),
+                                            );
                                         }
-                                    } else {
-                                        for d in &app.wsl_distros {
-                                            if ui.button(format!("WSL · {}", d.name)).clicked() {
-                                                new_kind = Some(SessionKind::Wsl {
-                                                    distro: Some(d.name.clone()),
-                                                });
+                                        WslState::Error(err) => {
+                                            ui.label(
+                                                RichText::new("无法读取 WSL 发行版")
+                                                    .color(RED),
+                                            );
+                                            ui.label(
+                                                RichText::new(err.clone())
+                                                    .size(10.3)
+                                                    .color(dim_color()),
+                                            );
+                                            if ui.button("重新检测").clicked() {
+                                                wsl_redetect = true;
                                                 ui.close_menu();
+                                            }
+                                        }
+                                        _ => {
+                                            if app.wsl_distros.is_empty() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "没有检测到已安装的 WSL 发行版",
+                                                    )
+                                                    .color(dim_color()),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        "可在终端执行 wsl --install 安装",
+                                                    )
+                                                    .size(10.3)
+                                                    .color(dim_color()),
+                                                );
+                                                if ui.button("重新检测").clicked() {
+                                                    wsl_redetect = true;
+                                                    ui.close_menu();
+                                                }
+                                            } else {
+                                                for d in &app.wsl_distros {
+                                                    let label = if d.is_default {
+                                                        format!("WSL · {}（默认）", d.name)
+                                                    } else {
+                                                        format!("WSL · {}", d.name)
+                                                    };
+                                                    if ui.button(label).clicked() {
+                                                        new_kind = Some(SessionKind::Wsl {
+                                                            distro: Some(d.name.clone()),
+                                                        });
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                ui.separator();
+                                                if ui.button("重新检测").clicked() {
+                                                    wsl_redetect = true;
+                                                    ui.close_menu();
+                                                }
                                             }
                                         }
                                     }
                                 });
                                 ui.menu_button("SSH 服务器", |ui| {
                                     if app.cfg.ssh_profiles.is_empty() {
-                                        ui.label(RichText::new("还没有保存的服务器").color(DIM));
+                                        ui.label(RichText::new("还没有保存的服务器").color(dim_color()));
                                     } else {
                                         for p in &app.cfg.ssh_profiles {
                                             if ui.button(p.display_name()).clicked() {
@@ -760,7 +1007,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("连接").size(11.5).color(ACCENT),
+                                RichText::new("连接").size(11.5).color(accent_color()),
                             )
                             .frame(false),
                         )
@@ -772,7 +1019,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("⌕").size(13.0).color(DIM),
+                                RichText::new("⌕").size(13.0).color(dim_color()),
                             )
                             .frame(false),
                         )
@@ -784,7 +1031,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("⚙").size(13.0).color(DIM),
+                                RichText::new("⚙").size(13.0).color(dim_color()),
                             )
                             .frame(false),
                         )
@@ -811,7 +1058,8 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
         }
     }
     if let Some(i) = rename_at {
-        app.active = i;
+        // 走 select_tab 统一处理分屏/焦点，不要裸赋值 active。
+        app.select_tab(i);
         app.begin_rename_at(Some(i));
     }
     if let Some(i) = duplicate {
@@ -827,6 +1075,9 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
     }
     if unsplit {
         app.close_split();
+    }
+    if wsl_redetect {
+        app.start_wsl_detection();
     }
     if let Some(kind) = new_kind {
         app.open_session(kind);
@@ -847,7 +1098,7 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .size(10.8)
-            .color(DIM)
+            .color(dim_color())
             .strong(),
     );
     ui.add_space(2.0);
@@ -856,8 +1107,8 @@ fn section(ui: &mut egui::Ui, title: &str) {
 fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(label).size(11.3).color(DIM));
-        ui.label(RichText::new(value.into()).size(11.8).color(TEXT));
+        ui.label(RichText::new(label).size(11.3).color(dim_color()));
+        ui.label(RichText::new(value.into()).size(11.8).color(text_color()));
     });
 }
 
@@ -925,9 +1176,9 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
     egui::SidePanel::right("wren-details")
         .frame(
             egui::Frame::NONE
-                .fill(PANEL)
+                .fill(panel_color())
                 .inner_margin(Margin::symmetric(12, 8))
-                .stroke(Stroke::new(1.0_f32, BORDER)),
+                .stroke(Stroke::new(1.0_f32, border_color())),
         )
         .resizable(true)
         .default_width(342.0)
@@ -945,11 +1196,11 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                         AMBER
                     },
                 );
-                ui.label(RichText::new("系统详情").size(14.0).color(TEXT).strong());
+                ui.label(RichText::new("系统详情").size(14.0).color(text_color()).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("×").size(15.0).color(DIM))
+                            egui::Button::new(RichText::new("×").size(15.0).color(dim_color()))
                                 .frame(false),
                         )
                         .clicked()
@@ -960,11 +1211,11 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                badge(ui, kind.badge(), if kind.is_remote() { BLUE } else { ACCENT });
+                badge(ui, kind.badge(), if kind.is_remote() { BLUE } else { accent_color() });
                 ui.label(
                     RichText::new(format::shorten(&kind.target(), 40))
                         .size(11.0)
-                        .color(DIM),
+                        .color(dim_color()),
                 );
             });
 
@@ -984,7 +1235,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                                 "在 SSH 连接设置中开启轮询后，即可在这里查看远端系统的详细信息。",
                             )
                             .size(11.5)
-                            .color(DIM),
+                            .color(dim_color()),
                         );
                         return;
                     }
@@ -1014,7 +1265,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                                             "提示：SSH 状态轮询使用独立的免密连接，请配置密钥或 ssh-agent。",
                                         )
                                         .size(10.3)
-                                        .color(DIM),
+                                        .color(dim_color()),
                                     );
                                 }
                             });
@@ -1118,7 +1369,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
 
                     section(ui, "磁盘");
                     if snap.disks.is_empty() {
-                        ui.label(RichText::new("—").size(11.5).color(DIM));
+                        ui.label(RichText::new("—").size(11.5).color(dim_color()));
                     }
                     for d in snap.disks.iter().take(8) {
                         let pct = if d.total == 0 {
@@ -1131,7 +1382,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                             let mount = ui.label(
                                 RichText::new(format::shorten(&d.mount, 26))
                                     .size(11.2)
-                                    .color(TEXT),
+                                    .color(text_color()),
                             );
                             mount.on_hover_text(format!(
                                 "{}\n设备：{}\n可用：{}",
@@ -1141,7 +1392,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                             ));
                             if !d.file_system.is_empty() {
                                 ui.label(
-                                    RichText::new(&d.file_system).size(9.8).color(DIM),
+                                    RichText::new(&d.file_system).size(9.8).color(dim_color()),
                                 );
                             }
                             if d.removable {
@@ -1206,25 +1457,25 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                         ui.label(
                             RichText::new("网络速率在第一次采样后显示")
                                 .size(10.3)
-                                .color(DIM),
+                                .color(dim_color()),
                         );
                     }
 
                     section(ui, "进程");
                     if snap.top_procs.is_empty() {
-                        ui.label(RichText::new("—").size(11.5).color(DIM));
+                        ui.label(RichText::new("—").size(11.5).color(dim_color()));
                     }
                     for p in snap.top_procs.iter().take(8) {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format::shorten(&p.name, 24))
                                     .size(11.0)
-                                    .color(TEXT),
+                                    .color(text_color()),
                             );
                             ui.label(
                                 RichText::new(format!("PID {}", p.pid))
                                     .size(9.8)
-                                    .color(DIM),
+                                    .color(dim_color()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
@@ -1233,7 +1484,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                                         p.cpu, p.mem_pct
                                     ))
                                     .size(9.8)
-                                    .color(DIM),
+                                    .color(dim_color()),
                                 );
                             });
                         });
@@ -1244,7 +1495,7 @@ pub fn details_panel(app: &mut WrenApp, ctx: &egui::Context) {
                     ui.label(
                         RichText::new("本地 1.5s · WSL 4s · SSH 8s 自动刷新")
                             .size(9.8)
-                            .color(DIM),
+                            .color(dim_color()),
                     );
                     ui.add_space(6.0);
                 });
@@ -1296,13 +1547,13 @@ pub fn find_bar(app: &mut WrenApp, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("wren-find")
         .frame(
             egui::Frame::NONE
-                .fill(CARD)
+                .fill(card_color())
                 .inner_margin(Margin::symmetric(10, 6))
-                .stroke(Stroke::new(1.0_f32, BORDER)),
+                .stroke(Stroke::new(1.0_f32, border_color())),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("查找").size(11.5).color(DIM));
+                ui.label(RichText::new("查找").size(11.5).color(dim_color()));
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut app.find_query)
                         .hint_text("输入要查找的文本")
@@ -1346,7 +1597,7 @@ pub fn find_bar(app: &mut WrenApp, ctx: &egui::Context) {
                     } else {
                         format!("{}/{}", app.find_current.min(total), total)
                     };
-                    ui.label(RichText::new(label).size(11.0).color(DIM));
+                    ui.label(RichText::new(label).size(11.0).color(dim_color()));
                 }
             });
         });
@@ -1425,7 +1676,7 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                         .num_columns(2)
                         .spacing([16.0, 10.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("终端配色").size(12.0).color(TEXT));
+                            ui.label(RichText::new("终端配色").size(12.0).color(text_color()));
                             let mut selected = app.cfg.theme.clone();
                             egui::ComboBox::from_id_salt("wren-theme-select")
                                 .selected_text(selected.clone())
@@ -1445,7 +1696,7 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                                 });
                             ui.end_row();
 
-                            ui.label(RichText::new("字号").size(12.0).color(TEXT));
+                            ui.label(RichText::new("字号").size(12.0).color(text_color()));
                             ui.horizontal(|ui| {
                                 let mut size = app.cfg.font_size;
                                 if ui
@@ -1467,7 +1718,7 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new("回滚缓冲").size(12.0).color(TEXT));
+                            ui.label(RichText::new("回滚缓冲").size(12.0).color(text_color()));
                             ui.horizontal(|ui| {
                                 let mut lines = app.cfg.scrollback_lines;
                                 if ui
@@ -1487,7 +1738,7 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new("本地刷新").size(12.0).color(TEXT));
+                            ui.label(RichText::new("本地刷新").size(12.0).color(text_color()));
                             ui.horizontal(|ui| {
                                 let mut ms = app.cfg.refresh_local_ms;
                                 if ui
@@ -1503,28 +1754,28 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new("WSL 刷新").size(12.0).color(TEXT));
+                            ui.label(RichText::new("WSL 刷新").size(12.0).color(text_color()));
                             ui.add(
                                 egui::Slider::new(&mut app.cfg.refresh_wsl_ms, 500..=60_000u64)
                                     .suffix(" ms"),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new("SSH 刷新").size(12.0).color(TEXT));
+                            ui.label(RichText::new("SSH 刷新").size(12.0).color(text_color()));
                             ui.add(
                                 egui::Slider::new(&mut app.cfg.refresh_ssh_ms, 1000..=60_000u64)
                                     .suffix(" ms"),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new("恢复标签").size(12.0).color(TEXT));
+                            ui.label(RichText::new("恢复标签").size(12.0).color(text_color()));
                             ui.checkbox(
                                 &mut app.cfg.restore_tabs,
                                 RichText::new("下次启动恢复上次的标签").size(11.5),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new("分屏").size(12.0).color(TEXT));
+                            ui.label(RichText::new("分屏").size(12.0).color(text_color()));
                             ui.horizontal(|ui| {
                                 let mut ratio = app.cfg.split_ratio;
                                 if ui
@@ -1540,7 +1791,7 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                                 ui.label(
                                     RichText::new(format!("左 {pct}% / 右 {}", 100 - pct))
                                         .size(11.0)
-                                        .color(DIM),
+                                        .color(dim_color()),
                                 );
                                 if app.split_backend.is_some() {
                                     if ui.button("取消分屏").clicked() {
@@ -1565,13 +1816,13 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                             "提示：回滚缓冲与刷新间隔的改动对已打开的标签不生效，需要重开标签或重启应用。",
                         )
                         .size(10.5)
-                        .color(DIM),
+                        .color(dim_color()),
                     );
 
                     ui.add_space(14.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    ui.label(RichText::new("快捷键").size(12.0).color(TEXT).strong());
+                    ui.label(RichText::new("快捷键").size(12.0).color(text_color()).strong());
                     ui.add_space(4.0);
                     egui::Grid::new("wren-shortcuts-grid")
                         .num_columns(2)
@@ -1581,10 +1832,10 @@ pub fn settings_window(app: &mut WrenApp, ctx: &egui::Context) {
                                 ui.label(
                                     RichText::new(*key)
                                         .size(11.0)
-                                        .color(ACCENT)
+                                        .color(accent_color())
                                         .monospace(),
                                 );
-                                ui.label(RichText::new(*desc).size(11.0).color(DIM));
+                                ui.label(RichText::new(*desc).size(11.0).color(dim_color()));
                                 ui.end_row();
                             }
                         });
@@ -1703,7 +1954,7 @@ pub fn terminal_area(app: &mut WrenApp, ui: &mut egui::Ui) {
     ui.painter().rect_filled(
         splitter_rect,
         CornerRadius::same(2),
-        if bar_hot { ACCENT } else { BORDER },
+        if bar_hot { accent_color() } else { border_color() },
     );
     if bar_hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -1866,14 +2117,14 @@ fn terminal_pane(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize, focus: bool) 
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(20, 30, 45))
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .stroke(Stroke::new(1.0_f32, border_color()))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (text, color) = match state {
                                 SessionState::Exited(0) => {
-                                    ("会话已结束".to_string(), DIM)
+                                    ("会话已结束".to_string(), dim_color())
                                 }
                                 SessionState::Exited(code) => {
                                     (format!("会话已结束（退出码 {code}）"), AMBER)
@@ -1920,7 +2171,7 @@ fn failed_session(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize) {
         ui.label(
             RichText::new(kind.target())
                 .size(12.5)
-                .color(DIM),
+                .color(dim_color()),
         );
         ui.add_space(14.0);
         egui::Frame::NONE
@@ -1938,7 +2189,7 @@ fn failed_session(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize) {
                     ui.label(
                         RichText::new("提示：确认 WSL 已安装，并在终端执行 wsl --list --verbose 检查发行版。")
                             .size(10.8)
-                            .color(DIM),
+                            .color(dim_color()),
                     );
                 }
                 if matches!(kind, SessionKind::Ssh { .. }) {
@@ -1946,7 +2197,7 @@ fn failed_session(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize) {
                     ui.label(
                         RichText::new("提示：确认 ssh.exe 可用、主机地址与端口正确，并已接受主机指纹。")
                             .size(10.8)
-                            .color(DIM),
+                            .color(dim_color()),
                     );
                 }
             });
@@ -1978,12 +2229,12 @@ fn welcome(app: &mut WrenApp, ui: &mut egui::Ui) {
     let mut connect = false;
     ui.vertical_centered(|ui| {
         ui.add_space(90.0);
-        ui.label(RichText::new("◆ WREN").size(34.0).color(ACCENT).strong());
+        ui.label(RichText::new("◆ WREN").size(34.0).color(accent_color()).strong());
         ui.add_space(4.0);
         ui.label(
             RichText::new("Windows 上的 Linux 风格终端 · 状态栏常驻 · 本地 / WSL / SSH")
                 .size(12.5)
-                .color(DIM),
+                .color(dim_color()),
         );
         ui.add_space(28.0);
         ui.horizontal(|ui| {
@@ -2010,7 +2261,7 @@ fn welcome(app: &mut WrenApp, ui: &mut egui::Ui) {
         ui.label(
             RichText::new("Ctrl+Shift+T 新建本地  ·  Ctrl+Shift+N 连接  ·  Ctrl+Tab 切换标签  ·  F12 系统详情")
                 .size(10.5)
-                .color(DIM),
+                .color(dim_color()),
         );
     });
     if local {
@@ -2026,6 +2277,62 @@ mod tests {
 
     fn area(w: f32) -> Rect {
         Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(w, 600.0))
+    }
+
+    #[test]
+    fn ui_colors_follow_theme_background() {
+        // 每套主题派生出的背景都应与该主题的终端背景同族，而不是固定的深蓝。
+        let wren = ui_colors_for("wren");
+        let solar = ui_colors_for("solarized-dark");
+        let gruv = ui_colors_for("gruvbox-dark");
+        assert_ne!(wren.bg, solar.bg, "不同主题应有不同界面底色");
+        assert_ne!(solar.bg, gruv.bg);
+        // solarized 是偏青的深蓝，蓝分量应明显高于红分量。
+        assert!(solar.bg.b() > solar.bg.r(), "solarized 底应偏蓝绿");
+    }
+
+    #[test]
+    fn ui_colors_have_readable_contrast() {
+        for name in ["wren", "default", "solarized-dark", "gruvbox-dark"] {
+            let c = ui_colors_for(name);
+            let lum = |x: &Color32| {
+                0.2126 * x.r() as f32 + 0.7152 * x.g() as f32 + 0.0722 * x.b() as f32
+            };
+            let text_l = lum(&c.text);
+            let bg_l = lum(&c.bg);
+            assert!(
+                (text_l - bg_l).abs() > 80.0,
+                "{name}: 正文与背景亮度差过小（{text_l} vs {bg_l}）"
+            );
+            let dim_l = lum(&c.dim);
+            assert!(
+                (dim_l - bg_l).abs() > 40.0,
+                "{name}: 次要文本对比度不足（{dim_l} vs {bg_l}）"
+            );
+            // 层次必须单调：bg < card_alt < card < card_hover
+            assert!(lum(&c.bg) <= lum(&c.card_alt) + 1.0, "{name}: 层次顺序错误");
+            assert!(lum(&c.card_alt) <= lum(&c.card) + 1.0, "{name}: 层次顺序错误");
+            assert!(lum(&c.card) <= lum(&c.card_hover) + 1.0, "{name}: 层次顺序错误");
+        }
+    }
+
+    #[test]
+    fn ui_colors_unknown_theme_falls_back() {
+        // 未知名回退到 wren，不能 panic 也不能返回全黑。
+        let c = ui_colors_for("no-such-theme-xyz");
+        assert_eq!(c.bg, ui_colors_for("wren").bg);
+    }
+
+    #[test]
+    fn shade_mixes_monotonically() {
+        let base = Color32::from_rgb(10, 20, 40);
+        let black = shade(base, Color32::BLACK, 0.5);
+        let white = shade(base, Color32::WHITE, 0.5);
+        assert!(black.r() < base.r() && black.g() < base.g());
+        assert!(white.r() > base.r() && white.g() > base.g());
+        // 边界不应越界
+        assert_eq!(shade(base, Color32::BLACK, 0.0), base);
+        assert_eq!(shade(base, Color32::BLACK, 1.0), Color32::BLACK);
     }
 
     #[test]
@@ -2115,7 +2422,7 @@ mod tests {
                         ui.painter().rect_filled(
                             resp.rect,
                             CornerRadius::same(2),
-                            ACCENT,
+                            accent_color(),
                         );
                     });
                 });

@@ -71,7 +71,7 @@ impl Default for ColorPalette {
 
 #[derive(Debug, Clone)]
 pub struct TerminalTheme {
-    palette: Box<ColorPalette>,
+    pub palette: Box<ColorPalette>,
     ansi256_colors: HashMap<u8, Color32>,
 }
 

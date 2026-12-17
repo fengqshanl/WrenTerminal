@@ -242,7 +242,7 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     let has_default = app.wsl_distros.iter().any(|d| d.is_default);
                     egui::Frame::NONE
-                        .fill(crate::ui::CARD)
+                        .fill(crate::ui::card_color())
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(12, 9))
                         .show(ui, |ui| {
@@ -250,7 +250,7 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                                 ui.label(RichText::new("默认发行版").size(13.5).strong());
                                 if has_default {
                                     ui.label(
-                                        RichText::new("wsl.exe 默认").size(11.0).color(crate::ui::DIM),
+                                        RichText::new("wsl.exe 默认").size(11.0).color(crate::ui::dim_color()),
                                     );
                                 }
                                 ui.with_layout(
@@ -270,16 +270,16 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                         ui.label(
                             RichText::new("没有检测到已安装的 WSL 发行版。可在终端执行 wsl --install 安装。")
                                 .size(12.5)
-                                .color(crate::ui::DIM),
+                                .color(crate::ui::dim_color()),
                         );
                     }
 
                     for (i, d) in app.wsl_distros.iter().enumerate() {
                         egui::Frame::NONE
                             .fill(if i % 2 == 0 {
-                                crate::ui::CARD
+                                crate::ui::card_color()
                             } else {
-                                crate::ui::CARD_ALT
+                                crate::ui::card_alt_color()
                             })
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 9))
@@ -290,7 +290,7 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                                         ui.label(
                                             RichText::new("默认")
                                                 .size(10.5)
-                                                .color(crate::ui::ACCENT),
+                                                .color(crate::ui::accent_color()),
                                         );
                                     }
                                     let running = d.state.contains("Run") || d.state.contains("运行");
@@ -300,13 +300,13 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                                             .color(if running {
                                                 crate::ui::GREEN
                                             } else {
-                                                crate::ui::DIM
+                                                crate::ui::dim_color()
                                             }),
                                     );
                                     ui.label(
                                         RichText::new(format!("WSL {}", d.version))
                                             .size(10.5)
-                                            .color(crate::ui::DIM),
+                                            .color(crate::ui::dim_color()),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -357,7 +357,7 @@ fn ssh_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
 
     if app.cfg.ssh_profiles.is_empty() {
         egui::Frame::NONE
-            .fill(crate::ui::CARD)
+            .fill(crate::ui::card_color())
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
@@ -371,7 +371,7 @@ fn ssh_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                     ui.label(
                         RichText::new("添加主机、用户名和端口，即可像本地终端一样使用。")
                             .size(12.0)
-                            .color(crate::ui::DIM),
+                            .color(crate::ui::dim_color()),
                     );
                     ui.add_space(10.0);
                     if ui.button("新建第一个 SSH 连接").clicked() {
@@ -390,9 +390,9 @@ fn ssh_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
             for (i, p) in app.cfg.ssh_profiles.iter().enumerate() {
                 egui::Frame::NONE
                     .fill(if i % 2 == 0 {
-                        crate::ui::CARD
+                        crate::ui::card_color()
                     } else {
-                        crate::ui::CARD_ALT
+                        crate::ui::card_alt_color()
                     })
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(12, 9))
@@ -407,7 +407,7 @@ fn ssh_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                                 if !p.poll_status {
                                     meta.push_str(" · 状态轮询关闭");
                                 }
-                                ui.label(RichText::new(meta).size(11.0).color(crate::ui::DIM));
+                                ui.label(RichText::new(meta).size(11.0).color(crate::ui::dim_color()));
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -480,7 +480,7 @@ fn ssh_form(app: &mut WrenApp, ui: &mut egui::Ui) {
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("主机 *").color(crate::ui::TEXT));
+                ui.label(RichText::new("主机 *").color(crate::ui::text_color()));
                 ui.add(
                     egui::TextEdit::singleline(&mut form.host)
                         .hint_text("IP 或域名，例如 192.168.1.10")

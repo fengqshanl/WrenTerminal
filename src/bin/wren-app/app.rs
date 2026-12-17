@@ -62,6 +62,11 @@ pub struct WrenApp {
     pub renaming: Option<usize>,
     /// 重命名输入框的临时内容。
     pub rename_buffer: String,
+    /// 进入重命名后只在首帧抢焦点。
+    ///
+    /// 每帧都 `request_focus()` 会让标签按钮永远拿不到点击事件（egui 的
+    /// Button 需要先获得焦点才响应 clicked），表现为「点标签没反应」。
+    pub rename_focus_pending: bool,
 
     // ---- 左右分屏 ----
     /// 右侧栏显示的会话 backend_id；None 表示未分屏。
@@ -84,7 +89,8 @@ pub struct WrenApp {
 
 impl WrenApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig) -> Self {
-        crate::ui::apply_style(&cc.egui_ctx);
+        // 按保存的主题初始化样式，保证首次启动就是用户上次选的配色。
+        crate::ui::apply_style_for(&cc.egui_ctx, &cfg.theme);
         let (tx, rx) = mpsc::channel();
         let initial_size = cfg.window_size.unwrap_or([1280.0, 820.0]);
         let term_theme = crate::ui::terminal_theme_named(&cfg.theme);
@@ -120,6 +126,7 @@ impl WrenApp {
             settings_open: false,
             renaming: None,
             rename_buffer: String::new(),
+            rename_focus_pending: false,
             split_backend: None,
             split_focus_right: false,
             last_window_size: initial_size,
@@ -137,6 +144,9 @@ impl WrenApp {
         } else {
             app.open_session(SessionKind::Local);
         }
+        // 启动即在后台探测 WSL 发行版：`＋` 菜单里可以直接列出并连接，
+        // 不必先弹「连接管理器」再等一轮检测。检测是异步的，不阻塞首帧。
+        app.start_wsl_detection();
         app
     }
 
@@ -332,6 +342,7 @@ impl WrenApp {
         };
         self.renaming = Some(i);
         self.rename_buffer = s.title();
+        self.rename_focus_pending = true;
         self.focus_terminal = false;
     }
 
@@ -368,6 +379,8 @@ impl WrenApp {
     pub fn set_theme(&mut self, name: &str) {
         self.cfg.theme = name.to_string();
         self.term_theme = crate::ui::terminal_theme_named(name);
+        // 界面样式也要跟着重算，否则输入框/菜单/滑块仍是旧配色。
+        crate::ui::apply_style_for(&self.ctx, name);
         self.cfg.save();
     }
 
@@ -948,7 +961,7 @@ impl WrenApp {
             crate::ui::details_panel(self, ctx);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(crate::ui::BG))
+            .frame(egui::Frame::NONE.fill(crate::ui::bg_color()))
             .show(ctx, |ui| {
                 crate::ui::terminal_area(self, ui);
             });
@@ -966,7 +979,7 @@ impl WrenApp {
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
                         egui::Frame::NONE
-                            .fill(crate::ui::TOAST_BG)
+                            .fill(crate::ui::toast_bg_color())
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(14, 8))
                             .show(ui, |ui| {
