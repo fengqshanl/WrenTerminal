@@ -85,10 +85,6 @@ pub fn latency(d: Option<Duration>) -> String {
     }
 }
 
-pub fn clock() -> String {
-    chrono::Local::now().format("%H:%M:%S").to_string()
-}
-
 pub fn datetime() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }

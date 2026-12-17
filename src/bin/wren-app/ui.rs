@@ -471,20 +471,12 @@ fn status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
-/// 顶部状态栏用的紧凑图标按钮。
+/// 顶部状态栏：只显示当前会话所在系统的运行指标。
 ///
-/// 状态栏横向空间宝贵，文字按钮（「详情」「置顶」）会把第一行挤得很杂，
-/// 因此统一用单字符图标 + 悬停提示。选中态用高亮色区分。
-fn icon_button(ui: &mut egui::Ui, glyph: &str, color: Color32, tip: &str) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(glyph).size(13.0).color(color))
-            .frame(false)
-            .min_size(Vec2::splat(18.0)),
-    )
-    .on_hover_text(tip)
-    .clicked()
-}
-
+/// 会话标识（类型徽标、主机名、系统名）与「连接 / 详情 / 置顶 / 时钟」
+/// 那一行已按需求移除：标签栏已经能看出当前是哪个会话，状态栏的版面
+/// 全部留给指标。详情面板仍可用 F12 打开，新建连接用 Ctrl+Shift+N
+/// 或标签栏的 `＋` 菜单。
 pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
     let Some(idx) = app.active_index() else {
         return;
@@ -493,50 +485,10 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
     let snap = session.stats.as_ref().map(|s| s.latest()).unwrap_or_default();
     let has_stats = session.stats.is_some();
     let is_remote = session.kind.is_remote();
-    let badge_text = session.kind.badge();
-    let target = session.kind.target();
     let is_local = matches!(session.kind, SessionKind::Local);
-    let host = if !snap.host.trim().is_empty() {
-        snap.host.clone()
-    } else if is_local {
-        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
-    } else {
-        target.clone()
-    };
-    let os = if snap.os.trim().is_empty() {
-        "正在采集状态…".to_string()
-    } else {
-        snap.os.clone()
-    };
-    let details_open = app.details_open;
     let screen_w = ctx.screen_rect().width();
     let wide = screen_w >= 1080.0;
     let error = snap.error.clone();
-    let connected = snap.connected;
-
-    let dot = if !has_stats {
-        Color32::from_rgb(90, 100, 116)
-    } else if error.is_some() {
-        RED
-    } else if connected {
-        GREEN
-    } else {
-        AMBER
-    };
-    let state_text = if !has_stats {
-        "状态轮询关闭"
-    } else if error.is_some() {
-        "状态离线"
-    } else if snap.updated.is_none() {
-        "正在连接"
-    } else {
-        "实时"
-    };
-
-    let mut toggle_details = false;
-    let mut open_connect = false;
-    let mut toggle_top = false;
-    let always_on_top = app.cfg.always_on_top;
 
     egui::TopBottomPanel::top("wren-status")
         .frame(
@@ -546,59 +498,6 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
                 .stroke(Stroke::new(1.0_f32, border_color())),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                // 第一行只保留「这是什么会话」的最小信息，把版面让给下面的电脑状态指标。
-                badge(ui, badge_text, if is_remote { BLUE } else { accent_color() });
-                status_dot(ui, dot);
-                ui.label(
-                    RichText::new(format::shorten(&host, 30))
-                        .size(12.5)
-                        .color(text_color())
-                        .strong(),
-                )
-                .on_hover_text(format!(
-                    "{} · {}\nWren v{} · 本地 / WSL / SSH",
-                    target,
-                    snap.os,
-                    env!("CARGO_PKG_VERSION")
-                ));
-                if wide {
-                    ui.label(
-                        RichText::new(format::shorten(&os, 34))
-                            .size(10.8)
-                            .color(dim_color()),
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // 图标按钮：文字标签会让这一行显得杂乱，改用符号 + tooltip。
-                    if icon_button(ui, "＋", accent_color(), "新建本地 / WSL / SSH 连接  (Ctrl+Shift+N)") {
-                        open_connect = true;
-                    }
-                    if icon_button(
-                        ui,
-                        "◫",
-                        if details_open { accent_color() } else { dim_color() },
-                        "展开/收起系统详情  (F12)",
-                    ) {
-                        toggle_details = true;
-                    }
-                    if icon_button(ui, if always_on_top { "◉" } else { "○" }, if always_on_top { accent_color() } else { dim_color() }, "窗口保持在最前") {
-                        toggle_top = true;
-                    }
-                    ui.label(RichText::new(format::clock()).size(11.5).color(dim_color()));
-                    // 只在异常/离线时才占用版面提示，正常时不打扰。
-                    if error.is_some() || !has_stats {
-                        ui.label(
-                            RichText::new(state_text).size(10.3).color(dot),
-                        );
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if !has_stats {
@@ -697,18 +596,6 @@ pub fn status_bar(app: &mut WrenApp, ctx: &egui::Context) {
                 }
             });
         });
-
-    if toggle_details {
-        app.details_open = !app.details_open;
-        app.cfg.details_open = app.details_open;
-        app.cfg.save();
-    }
-    if toggle_top {
-        app.set_always_on_top(!always_on_top, ctx);
-    }
-    if open_connect {
-        app.open_connect();
-    }
 }
 
 pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {

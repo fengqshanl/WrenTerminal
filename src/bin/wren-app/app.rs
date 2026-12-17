@@ -84,7 +84,6 @@ pub struct WrenApp {
 
     last_window_size: [f32; 2],
     last_save: Instant,
-    top_applied: bool,
     /// 正在按配置恢复标签。期间不做持久化，避免把「恢复了一半」的列表写回磁盘。
     restoring: bool,
 }
@@ -133,7 +132,6 @@ impl WrenApp {
             split_focus_right: false,
             last_window_size: initial_size,
             last_save: Instant::now(),
-            top_applied: false,
             restoring: false,
         };
         app.details_open = app.cfg.details_open;
@@ -543,23 +541,6 @@ impl WrenApp {
         self.cfg.save();
     }
 
-    /// 切换窗口置顶。只有用户主动点击“置顶”按钮时才会调用。
-    pub fn set_always_on_top(&mut self, on: bool, ctx: &egui::Context) {
-        self.cfg.always_on_top = on;
-        self.cfg.save();
-        self.top_applied = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on {
-            egui::WindowLevel::AlwaysOnTop
-        } else {
-            egui::WindowLevel::Normal
-        }));
-        self.toast(if on {
-            "窗口已置顶".into()
-        } else {
-            "已取消置顶".into()
-        });
-    }
-
     // ===================== 连接对话框 =====================
 
     pub fn open_connect(&mut self) {
@@ -938,18 +919,6 @@ impl WrenApp {
         let screen = ctx.screen_rect().size();
         self.last_window_size = [screen.x, screen.y];
         self.save_if_needed();
-
-        // 首次启动时应用保存的置顶设置（默认关闭）。
-        if !self.top_applied {
-            self.top_applied = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                if self.cfg.always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                },
-            ));
-        }
 
         let title = self
             .active_session()
