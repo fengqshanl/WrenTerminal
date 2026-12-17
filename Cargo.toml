@@ -1,6 +1,6 @@
 [package]
 name = "wren"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Wren - A lightweight Linux-style command-line compatibility shell for Windows, written in Rust."
 authors = ["Wren contributors"]
@@ -37,6 +37,10 @@ chrono = "0.4"
 # grep 的正则匹配（-E/-w/-F 等）；此前只是 alacritty_terminal 的传递依赖
 regex = "1"
 ico = "0.3"
+# 终端的右键「粘贴」需要直接读系统剪贴板。
+# egui 的 ViewportCommand::RequestPaste 只对 TextEdit 生效，终端部件拿不到内容；
+# arboard 已是 egui-winit 的传递依赖，这里显式声明版本避免隐式依赖。
+arboard = "3"
 
 [dev-dependencies]
 # examples/make_icon.rs 用来自动生成应用图标（PNG 编码）

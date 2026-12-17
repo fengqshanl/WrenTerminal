@@ -315,7 +315,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("F2", "重命名当前标签"),
     ("Ctrl+,", "打开设置"),
     ("Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 复位字号"),
-    ("Ctrl+Shift+C / Ctrl+Shift+V", "复制 / 粘贴"),
+    ("Ctrl+Shift+C / Ctrl+Shift+V", "复制 / 粘贴（也可用右键菜单）"),
     ("F12", "展开或收起系统详情"),
 ];
 
@@ -2017,6 +2017,8 @@ fn terminal_pane(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize, focus: bool) 
     let mut clicked_focus = false;
     let mut restart = false;
     let mut close_tab = false;
+    // 右键菜单里的复制/粘贴给出一次轻量反馈，避免「点了不知道有没有生效」。
+    let mut clipboard_notice: Option<&'static str> = None;
 
     {
         let session = &mut app.sessions[idx];
@@ -2044,6 +2046,73 @@ fn terminal_pane(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize, focus: bool) 
                 if resp.clicked() {
                     clicked_focus = true;
                 }
+
+                // Ctrl+C 复制成功后的提示（标记由 view 层置位）。
+                if crate::view::take_copied_notice(ui.ctx()) {
+                    clipboard_notice = Some("已复制到剪贴板");
+                }
+
+                // 终端区域右键菜单。
+                //
+                // Windows 用户的直觉是「右键复制/粘贴」，此前终端只支持
+                // Ctrl+Shift+C/V，完全没有右键入口。这里补齐标准四项。
+                // 有选区才允许「复制」，无选区时置灰，避免点了没反应。
+                let has_selection = backend.has_selection();
+                resp.context_menu(|ui| {
+                    if ui
+                        .add_enabled(has_selection, egui::Button::new("复制"))
+                        .clicked()
+                    {
+                        let text = backend.selectable_content();
+                        if !text.is_empty() {
+                            ui.ctx().copy_text(text);
+                            clipboard_notice = Some("已复制到剪贴板");
+                        }
+                        ui.close_menu();
+                    }
+
+                    if ui.button("粘贴").clicked() {
+                        if let Some(text) = read_clipboard_text() {
+                            if !text.is_empty() {
+                                let bracketed = backend
+                                    .last_content()
+                                    .terminal_mode
+                                    .contains(
+                                        alacritty_terminal::term::TermMode::BRACKETED_PASTE,
+                                    );
+                                let payload =
+                                    crate::view::paste_payload(&text, bracketed);
+                                backend.process_command(
+                                    crate::backend::BackendCommand::Write(payload),
+                                );
+                                clicked_focus = true;
+                            }
+                        }
+                        ui.close_menu();
+                    }
+
+                    ui.separator();
+
+                    if ui.button("全选").clicked() {
+                        backend.process_command(
+                            crate::backend::BackendCommand::SelectAll,
+                        );
+                        clicked_focus = true;
+                        ui.close_menu();
+                    }
+
+                    if ui.button("清屏").clicked() {
+                        backend.process_command(
+                            crate::backend::BackendCommand::ClearSelection,
+                        );
+                        // 清屏同时清掉回滚缓冲与可视区，等价于 clear 命令。
+                        backend.process_command(
+                            crate::backend::BackendCommand::Write(b"clear\r".to_vec()),
+                        );
+                        clicked_focus = true;
+                        ui.close_menu();
+                    }
+                });
 
                 let (offset, history) = backend.scroll_state();
                 if history > 0 {
@@ -2147,6 +2216,10 @@ fn terminal_pane(app: &mut WrenApp, ui: &mut egui::Ui, idx: usize, focus: bool) 
         app.restart_session(idx);
     } else if close_tab {
         app.close_session(idx);
+    }
+
+    if let Some(msg) = clipboard_notice {
+        app.toast(msg.to_string());
     }
 
     clicked_focus
@@ -2269,6 +2342,16 @@ fn welcome(app: &mut WrenApp, ui: &mut egui::Ui) {
     } else if connect {
         app.open_connect();
     }
+}
+
+/// 直接读系统剪贴板的文本内容。
+///
+/// egui 的 `ViewportCommand::RequestPaste` 只会把内容送给获得焦点的 TextEdit，
+/// 终端部件拿不到；右键菜单的「粘贴」因此需要自己读一次剪贴板。
+/// 失败（剪贴板被占用、内容不是 UTF-8 文本）时返回 None，不弹错误——
+/// 用户按了没反应总比弹一个技术异常好。
+fn read_clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
 #[cfg(test)]

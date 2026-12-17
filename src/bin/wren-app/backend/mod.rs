@@ -45,6 +45,10 @@ pub enum BackendCommand {
     ScrollToLine(i32),
     /// 选中一段区域（查找命中项高亮）。
     SelectRange(Point, Point),
+    /// 全选：从回滚缓冲最顶行第一列选到光标所在行末尾。
+    SelectAll,
+    /// 清空选区（右键菜单「清屏」后，以及 Esc 取消选择时使用）。
+    ClearSelection,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +301,27 @@ impl TerminalBackend {
                 self.last_content.search_hit =
                     Some(SelectionRange::new(start, end, false));
             },
+            BackendCommand::SelectAll => {
+                // 从缓冲区最顶行（含回滚历史）选到最底行最后一列，
+                // 用 bottommost_line 而非 screen_lines，历史区才会一起被选中。
+                let top = term.topmost_line();
+                let bottom = term.grid().bottommost_line();
+                let start = Point::new(top, Column(0));
+                let end = Point::new(bottom, term.grid().last_column());
+                term.selection = Some(Selection::new(
+                    SelectionType::Simple,
+                    start,
+                    Side::Right,
+                ));
+                // Selection::new 只记住起点，终点要靠 update 推过去。
+                if let Some(ref mut sel) = term.selection {
+                    sel.update(end, Side::Right);
+                }
+            },
+            BackendCommand::ClearSelection => {
+                term.selection = None;
+                self.last_content.search_hit = None;
+            },
         };
     }
 
@@ -315,37 +340,67 @@ impl TerminalBackend {
         viewport_to_point(display_offset, Point::new(line, col))
     }
 
+    /// 是否已有非空选区。
+    ///
+    /// 右键菜单需要据此决定「复制」是否可点，逐字符拼一遍太浪费。
+    pub fn has_selection(&self) -> bool {
+        self.last_content()
+            .selectable_range
+            .is_some_and(|r| r.start != r.end)
+    }
+
+    /// 把选区内的格子拼成文本。
+    ///
+    /// 抽成独立函数是为了可测：这里同时处理三件容易出错的事——
+    /// 行间插入 `\n`、裁掉等宽格子带来的行尾填充空格、跳过宽字符占位格
+    /// （否则中文会被复制两遍）。
+    fn join_selection_cells<I>(cells: I) -> String
+    where
+        I: Iterator<Item = (i32, char, bool)>,
+    {
+        let mut result = String::new();
+        let mut line_text = String::new();
+        let mut current_line: Option<i32> = None;
+
+        for (line, ch, is_wide_spacer) in cells {
+            if current_line.is_some() && current_line != Some(line) {
+                result.push_str(line_text.trim_end());
+                result.push('\n');
+                line_text.clear();
+            }
+            current_line = Some(line);
+            if !is_wide_spacer {
+                line_text.push(ch);
+            }
+        }
+        result.push_str(line_text.trim_end());
+        result
+    }
+
     pub fn selectable_content(&self) -> String {
         let content = self.last_content();
         let Some(range) = content.selectable_range else {
             return String::new();
         };
-        // 逐行收集后再裁掉行尾空白：终端格子是等宽铺满的，
-        // 直接拼接会把大量填充空格也复制走（粘到编辑器里很难看）。
-        let mut result = String::new();
-        let mut line_text = String::new();
-        let mut current_line = None;
 
-        for indexed in content.grid.display_iter() {
-            if range.contains(indexed.point) {
-                if current_line.is_some() && current_line != Some(indexed.point.line) {
-                    result.push_str(line_text.trim_end());
-                    result.push('\n');
-                    line_text.clear();
-                }
-                current_line = Some(indexed.point.line);
-                // 宽字符的占位格不再重复写入，否则中文会被复制两遍。
-                if !indexed
+        // 必须从选区起点开始遍历，不能用 display_iter()。
+        // display_iter() 只覆盖当前视口的 screen_lines 行，当选区延伸到
+        // 回滚历史区（或跨屏拖选）时，视口之外的部分会被整段丢弃，
+        // 表现为"拖选一大段只复制到一小部分"。
+        let cells = content
+            .grid
+            .iter_from(range.start)
+            .take_while(move |indexed| indexed.point <= range.end)
+            .filter(move |indexed| range.contains(indexed.point))
+            .map(|indexed| {
+                let is_wide_spacer = indexed
                     .cell
                     .flags
-                    .contains(term::cell::Flags::WIDE_CHAR_SPACER)
-                {
-                    line_text.push(indexed.c);
-                }
-            }
-        }
-        result.push_str(line_text.trim_end());
-        result
+                    .contains(term::cell::Flags::WIDE_CHAR_SPACER);
+                (indexed.point.line.0, indexed.c, is_wide_spacer)
+            });
+
+        Self::join_selection_cells(cells)
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
@@ -741,5 +796,65 @@ pub struct EventProxy(mpsc::Sender<Event>);
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(event.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalBackend;
+
+    /// 简单的辅助构造：把一条字符串铺成某一行，末尾补若干空格模拟等宽填充。
+    fn row(line: i32, text: &str, pad: usize) -> Vec<(i32, char, bool)> {
+        let mut v: Vec<_> = text.chars().map(|c| (line, c, false)).collect();
+        v.extend(std::iter::repeat((line, ' ', false)).take(pad));
+        v
+    }
+
+    /// 多行选区应逐行拼接，行间用单个 `\n`，且行尾填充空格被裁掉。
+    #[test]
+    fn join_selection_trims_trailing_padding() {
+        let mut cells = row(0, "hello", 5);
+        cells.extend(row(1, "world", 5));
+        let out = TerminalBackend::join_selection_cells(cells.into_iter());
+        assert_eq!(out, "hello\nworld");
+    }
+
+    /// 跨越多行（模拟跨屏/历史区选中）时每一行都不能丢。
+    ///
+    /// 这正是原实现用 display_iter 时丢掉视口外内容的回归点。
+    #[test]
+    fn join_selection_keeps_every_line_across_screens() {
+        let mut cells = Vec::new();
+        for line in 0..40 {
+            cells.extend(row(line, &format!("L{line}"), 2));
+        }
+        let out = TerminalBackend::join_selection_cells(cells.into_iter());
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), 40, "40 行应全部保留");
+        assert_eq!(lines[0], "L0");
+        assert_eq!(lines[39], "L39");
+    }
+
+    /// 宽字符占位格要跳过，否则中文会被复制两遍。
+    #[test]
+    fn join_selection_skips_wide_char_spacers() {
+        let cells = vec![
+            (0, '中', false),
+            (0, ' ', true), // 占位格
+            (0, '文', false),
+            (0, ' ', true), // 占位格
+        ];
+        let out = TerminalBackend::join_selection_cells(cells.into_iter());
+        assert_eq!(out, "中文");
+    }
+
+    /// 纯空白行应变成空行，不残留空格。
+    #[test]
+    fn join_selection_blank_line_becomes_empty() {
+        let mut cells = row(0, "abc", 0);
+        cells.extend(row(1, "", 8));
+        cells.extend(row(2, "def", 0));
+        let out = TerminalBackend::join_selection_cells(cells.into_iter());
+        assert_eq!(out, "abc\n\ndef");
     }
 }

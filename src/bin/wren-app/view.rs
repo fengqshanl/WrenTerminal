@@ -26,6 +26,12 @@ use crate::types::Size;
 
 const EGUI_TERM_WIDGET_ID_PREFIX: &str = "egui_term::instance::";
 
+/// 判定"真的在拖选"而非"单击"的位移阈值（像素）。
+///
+/// 触控板与高 DPI 鼠标按下时常有 1~2px 的抖动，阈值取 4px 可以滤掉；
+/// 同时又不至于让用户觉得拖了一小段却没选中。
+const DRAG_THRESHOLD: f32 = 4.0;
+
 #[derive(Debug, Clone)]
 enum InputAction {
     BackendCall(BackendCommand),
@@ -36,6 +42,15 @@ enum InputAction {
 #[derive(Clone, Default)]
 pub struct TerminalViewState {
     is_dragged: bool,
+    /// 本次拖拽是否已经真正开始建选区。
+    ///
+    /// 单击只应改变焦点、不应清掉已有选区，所以按下时不立刻 `SelectStart`，
+    /// 等指针移动超过阈值后再建。双击/三击例外——它们必须在按下时就建好选区。
+    selection_started: bool,
+    /// 按下时的坐标，用来判断是否已经越过拖动阈值。
+    press_position: Option<Pos2>,
+    /// 本帧是否刚完成一次成功的 Ctrl+C 复制（用于弹一次提示）。
+    copied_notice: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
     /// 输入法正在拼写（未上屏）的预编辑文本。为空表示当前没有组合。
@@ -72,9 +87,26 @@ impl Widget for TerminalView<'_> {
             .process_input(&layout, &mut state)
             .show(&mut state, &layout, &painter);
 
+        // Ctrl+C 复制成功后留一个一次性标记，由外层取走并弹提示。
+        // 放在这里而不是直接在 view 内调用 app.toast，是因为 view 拿不到 app。
+        if state.copied_notice {
+            state.copied_notice = false;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(Id::new("wren-copied-notice"), true)
+            });
+        }
+
         ui.memory_mut(|m| m.data.insert_temp(widget_id, state));
         layout
     }
+}
+
+/// 取走「刚刚复制过」的一次性标记。外层每帧调用一次即可。
+pub fn take_copied_notice(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| {
+        d.remove_temp::<bool>(Id::new("wren-copied-notice"))
+            .unwrap_or(false)
+    })
 }
 
 impl<'a> TerminalView<'a> {
@@ -154,14 +186,41 @@ impl<'a> TerminalView<'a> {
     ) -> Self {
         // 原实现要求鼠标也停在终端区域内，用户把鼠标移到状态栏、标签栏后
         // 键盘输入就会失效。终端是当前活动标签时，仅凭焦点就应接收输入。
-        if !layout.has_focus() {
+        //
+        // 注意：粘贴不能受焦点限制。打开查找栏/设置面板后焦点在别处，
+        // 但用户把内容从别处粘进终端是明确意图，这里单独放行 Paste 事件。
+        let has_focus = layout.has_focus();
+        let modifiers = layout.ctx.input(|i| i.modifiers);
+
+        if !has_focus {
+            let pasted = layout.ctx.input_mut(|i| {
+                let mut out = Vec::new();
+                i.events.retain(|e| match e {
+                    egui::Event::Paste(text) => {
+                        out.push(process_paste_event(text, self.backend));
+                        false
+                    },
+                    _ => true,
+                });
+                out
+            });
+            for action in pasted {
+                match action {
+                    InputAction::BackendCall(cmd) => {
+                        self.backend.process_command(cmd);
+                    },
+                    InputAction::WriteToClipboard(data) => {
+                        layout.ctx.copy_text(data);
+                    },
+                    InputAction::Ignore => {},
+                }
+            }
             return self;
         }
 
         // 键盘/粘贴在焦点存在时始终处理；鼠标事件只在指针位于终端区域内时处理，
         // 否则右侧滚动条、状态栏等位置的点击会被误判为终端选区。
         let pointer_inside = layout.contains_pointer();
-        let modifiers = layout.ctx.input(|i| i.modifiers);
 
         // 主动向 egui 申请 IME。egui-winit 只有在 `platform_output.ime` 为 Some
         // 时才会调用 `window.set_ime_allowed(true)`；该项原本只由 TextEdit 设置，
@@ -254,6 +313,7 @@ impl<'a> TerminalView<'a> {
                     },
                     InputAction::WriteToClipboard(data) => {
                         layout.ctx.copy_text(data);
+                        state.copied_notice = true;
                     },
                     InputAction::Ignore => {},
                 }
@@ -452,10 +512,8 @@ fn process_keyboard_event(
             process_text_event(&text, modifiers, backend, bindings_layout)
         },
         // Ctrl+V / Ctrl+Shift+V 都直接粘贴（Windows 终端习惯）。
-        egui::Event::Paste(text) => {
-            let _ = modifiers;
-            InputAction::BackendCall(BackendCommand::Write(text.into_bytes()))
-        },
+        // 具体归一化与 bracketed paste 处理见 `process_paste_event`。
+        egui::Event::Paste(text) => process_paste_event(&text, backend),
         // 有选中内容时 Ctrl+C 复制；没有选中时发送 ^C 中断程序。
         egui::Event::Copy => {
             let content = backend.selectable_content();
@@ -464,6 +522,11 @@ fn process_keyboard_event(
             } else {
                 InputAction::WriteToClipboard(content)
             }
+        },
+        // Ctrl+X：终端没有"剪切"的概念，但 egui-winit 会把它截获成 Event::Cut，
+        // 不处理就落到 `_ => Ignore` 被静默吞掉，导致原本该发出的 ^X 丢失。
+        egui::Event::Cut => {
+            InputAction::BackendCall(BackendCommand::Write([0x18].to_vec()))
         },
         egui::Event::Key {
             key,
@@ -505,6 +568,51 @@ fn process_text_event(
             text.as_bytes().to_vec(),
         ))
     }
+}
+
+/// 把剪贴板文本整理成终端能正确接收的字节流。
+///
+/// 两个必须的处理：
+///
+/// 1. **换行归一化**：PTY 里的 `\n`（LF）只负责下移一行、不回到行首，
+///    直接写入多行文本会让每一行相对上一行右偏一格。必须转成 `\r\n`。
+///    egui-winit 已经做过一次 `\r\n` → `\n`，所以这里只需 `\n` → `\r\n`。
+///
+/// 2. **bracketed paste**：程序（vim / less / htop 等）启用该模式时，
+///    粘贴内容要用 `\x1b[200~` … `\x1b[201~` 包起来，它才知道这是粘贴
+///    而不是逐字按键，否则会触发自动缩进、自动补全之类的副作用。
+///
+/// 右键菜单的「粘贴」也走这里，保证两条路径行为一致。
+pub fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+
+    let mut payload = String::with_capacity(normalized.len() + 12);
+    if bracketed {
+        payload.push_str("\x1b[200~");
+        payload.push_str(&normalized);
+        payload.push_str("\x1b[201~");
+    } else {
+        payload.push_str(&normalized);
+    }
+
+    payload.into_bytes()
+}
+
+fn process_paste_event(text: &str, backend: &TerminalBackend) -> InputAction {
+    let bracketed = backend
+        .last_content()
+        .terminal_mode
+        .contains(TermMode::BRACKETED_PASTE);
+
+    let payload = paste_payload(text, bracketed);
+    if payload.is_empty() {
+        return InputAction::Ignore;
+    }
+    InputAction::BackendCall(BackendCommand::Write(payload))
 }
 
 fn process_keyboard_key(
@@ -627,7 +735,17 @@ fn process_left_button_pressed(
     modifiers: &Modifiers,
 ) -> InputAction {
     state.is_dragged = true;
-    InputAction::BackendCall(build_start_select_command(layout, position, modifiers))
+    state.selection_started = false;
+    state.press_position = Some(position);
+
+    // 双击选词、三击选整行必须在按下时就建好选区；普通单击则先不动选区，
+    // 否则"点一下就把刚拖好的选区清掉"——用户想复制的内容还没按 Ctrl+C 就没了。
+    if layout.double_clicked() || layout.triple_clicked() || modifiers.alt {
+        state.selection_started = true;
+        InputAction::BackendCall(build_start_select_command(layout, position, modifiers))
+    } else {
+        InputAction::Ignore
+    }
 }
 
 fn process_left_button_released(
@@ -639,26 +757,31 @@ fn process_left_button_released(
     modifiers: &Modifiers,
 ) -> InputAction {
     state.is_dragged = false;
+    state.selection_started = false;
+    state.press_position = None;
+
     // 双击/三击在按下时已经建好选区，这里不再重建，否则会把
     // 刚落定的整词/整行选区又覆盖回单点选区。
     if layout.double_clicked() || layout.triple_clicked() {
-        InputAction::Ignore
-    } else {
-        let terminal_content = backend.last_content();
-        let binding_action = bindings_layout.get_action(
-            InputKind::Mouse(PointerButton::Primary),
-            *modifiers,
-            terminal_content.terminal_mode,
-        );
+        return InputAction::Ignore;
+    }
 
-        if binding_action == BindingAction::LinkOpen {
-            InputAction::BackendCall(BackendCommand::ProcessLink(
-                LinkAction::Open,
-                state.current_mouse_position_on_grid,
-            ))
-        } else {
-            InputAction::Ignore
-        }
+    // 纯单击没有建选区（见 process_left_button_pressed），已有选区因此得以保留；
+    // 这里只负责判断是不是点在超链接上。
+    let terminal_content = backend.last_content();
+    let binding_action = bindings_layout.get_action(
+        InputKind::Mouse(PointerButton::Primary),
+        *modifiers,
+        terminal_content.terminal_mode,
+    );
+
+    if binding_action == BindingAction::LinkOpen {
+        InputAction::BackendCall(BackendCommand::ProcessLink(
+            LinkAction::Open,
+            state.current_mouse_position_on_grid,
+        ))
+    } else {
+        InputAction::Ignore
     }
 }
 
@@ -707,22 +830,44 @@ fn process_mouse_move(
     // Handle command or selection update based on terminal mode and modifiers
     if state.is_dragged {
         let terminal_mode = terminal_content.terminal_mode;
-        let cmd = if terminal_mode.contains(TermMode::MOUSE_MOTION)
-            && modifiers.is_none()
-        {
-            InputAction::BackendCall(BackendCommand::MouseReport(
-                MouseButton::LeftMove,
-                *modifiers,
-                state.current_mouse_position_on_grid,
-                true,
-            ))
-        } else {
-            InputAction::BackendCall(BackendCommand::SelectUpdate(
-                cursor_x, cursor_y,
-            ))
-        };
 
-        actions.push(cmd);
+        // 单击不该建选区，只有指针真的移动了一段距离才开始拖选。
+        // 阈值取 4px：小于这个距离的抖动（触控板/高 DPI 鼠标常见）不算拖动。
+        if !state.selection_started
+            && !terminal_mode.intersects(TermMode::MOUSE_MODE)
+            && state
+                .press_position
+                .is_some_and(|p| p.distance(position) >= DRAG_THRESHOLD)
+        {
+            state.selection_started = true;
+            // 从按下点开始建选区，而不是从当前位置——否则会丢掉起手那一小段。
+            if let Some(p) = state.press_position {
+                actions.push(InputAction::BackendCall(
+                    build_start_select_command(layout, p, modifiers),
+                ));
+            }
+        }
+
+        // 还没有真正开始拖选时不发 SelectUpdate，否则会把选区重置成单点。
+        // 注意不能 `return`——那样会跳过后面的链接悬停检测。
+        if state.selection_started {
+            let cmd = if terminal_mode.contains(TermMode::MOUSE_MOTION)
+                && modifiers.is_none()
+            {
+                InputAction::BackendCall(BackendCommand::MouseReport(
+                    MouseButton::LeftMove,
+                    *modifiers,
+                    state.current_mouse_position_on_grid,
+                    true,
+                ))
+            } else {
+                InputAction::BackendCall(BackendCommand::SelectUpdate(
+                    cursor_x, cursor_y,
+                ))
+            };
+
+            actions.push(cmd);
+        }
     }
 
     // Handle link hover if applicable
@@ -734,4 +879,100 @@ fn process_mouse_move(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_payload;
+
+    /// 单行文本原样写入，不应被加上多余的回车。
+    #[test]
+    fn paste_single_line_is_untouched() {
+        assert_eq!(paste_payload("ls -la", false), b"ls -la".to_vec());
+    }
+
+    /// 多行文本的每个换行都必须变成 CRLF。
+    ///
+    /// 这是「粘贴多行后每行往右偏一格」的根因：PTY 里 LF 只下移不回行首。
+    #[test]
+    fn paste_multiline_converts_lf_to_crlf() {
+        let out = paste_payload("a\nb\nc", false);
+        assert_eq!(out, b"a\r\nb\r\nc".to_vec());
+    }
+
+    /// 已经带 CRLF 的文本不应变成 CRCRLF。
+    #[test]
+    fn paste_crlf_is_not_doubled() {
+        let out = paste_payload("a\r\nb", false);
+        assert_eq!(out, b"a\r\nb".to_vec());
+    }
+
+    /// 启用 bracketed paste 时必须加上起止标记，否则 vim 会当成逐字输入。
+    #[test]
+    fn paste_bracketed_wraps_payload() {
+        let out = paste_payload("echo hi", true);
+        let expected = b"\x1b[200~echo hi\x1b[201~".to_vec();
+        assert_eq!(out, expected);
+    }
+
+    /// bracketed paste 下的多行同样要做 CRLF 转换，且标记在最外层。
+    #[test]
+    fn paste_bracketed_multiline_keeps_crlf_inside_markers() {
+        let out = paste_payload("a\nb", true);
+        let expected = b"\x1b[200~a\r\nb\x1b[201~".to_vec();
+        assert_eq!(out, expected);
+    }
+
+    /// 空文本不产生任何字节，避免往终端里塞空写入。
+    #[test]
+    fn paste_empty_yields_nothing() {
+        assert!(paste_payload("", false).is_empty());
+        assert!(paste_payload("", true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod paste_roundtrip_tests {
+    use super::paste_payload;
+
+    /// 模拟完整链路：Windows 剪贴板的 CRLF
+    /// → egui-winit 归一化成 LF → 我们的 paste_payload 再转回 CRLF。
+    ///
+    /// 终端最终收到的必须还是每个换行一个 CRLF，不能变成 CRCRLF，
+    /// 也不能退化成裸 LF（那会让每行往右偏一格）。
+    #[test]
+    fn windows_clipboard_survives_the_full_roundtrip() {
+        let from_windows = "echo A\r\necho B\r\necho C";
+        // egui-winit 做的事（见 egui-winit-0.31.1/src/lib.rs:775）
+        let after_winit = from_windows.replace("\r\n", "\n");
+        assert_eq!(after_winit, "echo A\necho B\necho C");
+
+        let payload = paste_payload(&after_winit, false);
+        let text = String::from_utf8(payload).expect("valid utf8");
+        assert_eq!(text, "echo A\r\necho B\r\necho C");
+        // 关键：不能出现 CRCRLF
+        assert!(!text.contains("\r\r\n"));
+    }
+
+    /// 中文与多字节字符在换行转换中不能被破坏。
+    #[test]
+    fn paste_preserves_multibyte_text() {
+        let out = paste_payload("中文第一行\n中文第二行", false);
+        let text = String::from_utf8(out).expect("valid utf8");
+        assert_eq!(text, "中文第一行\r\n中文第二行");
+    }
+
+    /// 末尾单个换行要被保留（用户可能就想粘一个空行）。
+    #[test]
+    fn paste_keeps_trailing_newline() {
+        let out = paste_payload("cmd\n", false);
+        assert_eq!(out, b"cmd\r\n".to_vec());
+    }
+
+    /// 只有换行时也要正常处理，不能 panic 或返回空。
+    #[test]
+    fn paste_only_newlines_is_handled() {
+        let out = paste_payload("\n\n", false);
+        assert_eq!(out, b"\r\n\r\n".to_vec());
+    }
 }
