@@ -921,13 +921,17 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                         }
                                         WslState::Error(err) => {
                                             ui.label(
-                                                RichText::new("无法读取 WSL 发行版")
-                                                    .color(RED),
+                                                RichText::new(err.title()).color(RED),
                                             );
-                                            ui.label(
-                                                RichText::new(err.clone())
-                                                    .size(10.3)
-                                                    .color(dim_color()),
+                                            // 正文给出具体原因（哪个程序、为什么
+                                            // 启动不了）和下一步该查什么。
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err.message())
+                                                        .size(10.3)
+                                                        .color(dim_color()),
+                                                )
+                                                .wrap(),
                                             );
                                             if ui.button("重新检测").clicked() {
                                                 wsl_redetect = true;

@@ -17,7 +17,9 @@ pub enum WslState {
     Idle,
     Loading,
     Ready,
-    Error(String),
+    /// 探测失败。载荷保留错误分类，界面才能分别显示标题和正文，
+    /// 而不是只给用户一句笼统的「拒绝访问」。
+    Error(crate::stats::WslProbeError),
 }
 
 impl Default for WslState {
@@ -218,11 +220,19 @@ fn wsl_tab(app: &mut WrenApp, ui: &mut egui::Ui) {
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("无法读取 WSL 发行版")
+                        RichText::new(err.title())
                             .color(crate::ui::RED)
                             .strong(),
                     );
-                    ui.label(RichText::new(err).size(12.0).color(Color32::from_rgb(200, 170, 170)));
+                    // 标题只说「哪一类问题」，正文才给具体原因和下一步动作。
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err.message())
+                                .size(12.0)
+                                .color(Color32::from_rgb(200, 170, 170)),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("重试").clicked() {

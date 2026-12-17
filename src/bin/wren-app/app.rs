@@ -27,7 +27,9 @@ pub struct WrenApp {
     pub connect_tab: ConnectTab,
     pub wsl_state: WslState,
     pub wsl_distros: Vec<WslDistro>,
-    pub wsl_rx: Option<mpsc::Receiver<Result<Vec<WslDistro>, String>>>,
+    pub wsl_rx: Option<
+        mpsc::Receiver<Result<Vec<WslDistro>, crate::stats::WslProbeError>>,
+    >,
     pub ssh_form: SshForm,
     pub ssh_form_open: bool,
     pub editing_profile: Option<u64>,
@@ -598,7 +600,9 @@ impl WrenApp {
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.wsl_state = WslState::Error("WSL 检测线程异常结束".into());
+                self.wsl_state = WslState::Error(crate::stats::WslProbeError::Failed(
+                    "WSL 检测线程异常结束，请点「重新检测」再试一次。".into(),
+                ));
                 self.wsl_rx = None;
             }
         }

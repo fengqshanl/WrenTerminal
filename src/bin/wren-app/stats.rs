@@ -879,12 +879,26 @@ fn run_command(
     require_end: bool,
 ) -> Result<(Vec<u8>, Duration), String> {
     let start = Instant::now();
+    // 记下程序名：启动失败时必须告诉用户"是哪个程序"启动不了，
+    // 否则只显示「拒绝访问」会让人以为 WSL/SSH 本身坏了。
+    let program = cmd.get_program().to_string_lossy().to_string();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动命令: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let reason = match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                format!("找不到 {program}（未安装或不在 PATH 中）")
+            },
+            std::io::ErrorKind::PermissionDenied => {
+                // Windows 上是 os error 5。常见于安全软件/组策略拦截，
+                // 或是被沙箱环境限制——不是 WSL 本身的问题。
+                format!("无法启动 {program}：拒绝访问（可能被安全软件或策略拦截）")
+            },
+            _ => format!("无法启动 {program}：{e}"),
+        };
+        reason
+    })?;
 
     loop {
         match child.try_wait() {
@@ -983,13 +997,161 @@ pub fn detect_wsl() -> Result<Vec<WslDistro>, String> {
     Ok(distros)
 }
 
+/// WSL 探测失败的分类。
+///
+/// 把「wsl.exe 启动不了」和「WSL 装了但没有发行版」分开，是因为两者的
+/// 处理方式完全不同：前者要去查安全软件/策略，后者要去 wsl --install。
+/// 此前两者都走同一个 `WslState::Error`，提示里只有一句「拒绝访问」，
+/// 用户根本不知道是哪个程序被拦。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslProbeError {
+    /// `wsl.exe` 不存在（系统没装 WSL 或未启用该组件）。
+    NotInstalled,
+    /// `wsl.exe` 存在但无法启动（权限被拒、被安全软件/策略拦截）。
+    Blocked(String),
+    /// 已启动但执行出错（比如 `wsl -l -v` 自身报错）。
+    Failed(String),
+}
+
+impl WslProbeError {
+    /// 给界面用的完整说明。
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotInstalled => {
+                "找不到 wsl.exe：系统未安装 WSL，或在「启用或关闭 Windows 功能」中未勾选 \
+                 「适用于 Linux 的 Windows 子系统」。"
+                    .to_string()
+            },
+            Self::Blocked(detail) => {
+                format!("{detail}。请检查安全软件、组策略，或是否运行在受限环境中。")
+            },
+            Self::Failed(detail) => detail.clone(),
+        }
+    }
+
+    /// 给界面用的简短标题。
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "系统未安装 WSL",
+            Self::Blocked(_) => "无法启动 wsl.exe",
+            Self::Failed(_) => "读取 WSL 发行版失败",
+        }
+    }
+}
+
+/// 带分类的 WSL 探测。界面应优先用这个，以便给出可操作的提示。
+pub fn detect_wsl_classified() -> Result<Vec<WslDistro>, WslProbeError> {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.arg("-l").arg("-v");
+    hide_window(&mut cmd);
+
+    let mut probe = cmd;
+    probe.stdin(Stdio::null());
+    let spawn_err = match probe.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => {
+            // 启动成功，交给统一的读取逻辑收尾。
+            let start = Instant::now();
+            return finish_wsl_output(child, start, Duration::from_secs(10));
+        },
+        Err(e) => e,
+    };
+
+    Err(match spawn_err.kind() {
+        std::io::ErrorKind::NotFound => WslProbeError::NotInstalled,
+        std::io::ErrorKind::PermissionDenied => {
+            WslProbeError::Blocked("无法启动 wsl.exe：拒绝访问（错误码 5）".to_string())
+        },
+        _ => WslProbeError::Failed(format!("无法启动 wsl.exe：{spawn_err}")),
+    })
+}
+
+fn finish_wsl_output(
+    mut child: std::process::Child,
+    start: Instant,
+    timeout: Duration,
+) -> Result<Vec<WslDistro>, WslProbeError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait_with_output().map_err(|e| {
+                    WslProbeError::Failed(format!("读取 wsl 输出失败：{e}"))
+                })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let msg = stderr.trim();
+                    return Err(WslProbeError::Failed(if msg.is_empty() {
+                        format!("wsl -l -v 退出码 {}", output.status.code().unwrap_or(-1))
+                    } else {
+                        msg.to_string()
+                    }));
+                }
+                return Ok(parse_wsl_listing(&decode_wsl(&output.stdout)));
+            },
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WslProbeError::Failed(
+                        "查询 WSL 发行版超时（10 秒）".to_string(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(40));
+            },
+            Err(e) => {
+                return Err(WslProbeError::Failed(format!("等待 wsl 进程失败：{e}")))
+            },
+        }
+    }
+}
+
+/// 解析 `wsl.exe -l -v` 的文本输出。
+///
+/// 单独抽出来是因为它是纯函数、最容易出错（默认发行版带 `*` 前缀、
+/// 本地化表头、状态列含空格），值得独立测试。
+fn parse_wsl_listing(text: &str) -> Vec<WslDistro> {
+    let mut distros = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // 表头在不同语言下是 NAME/名称，也可能被 BOM 或空字符污染。
+        let lower = line.to_lowercase();
+        if lower.contains("name") || line.contains("名称") {
+            continue;
+        }
+        let is_default = line.starts_with('*');
+        let line = line.trim_start_matches('*').trim();
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        // 最后一列是版本号（1 或 2），中间可能有多段构成状态，
+        // 比如 "Running" 或 "Stopped"，取第 2 列即可。
+        distros.push(WslDistro {
+            name: parts[0].to_string(),
+            state: parts[1].to_string(),
+            version: parts[parts.len() - 1].to_string(),
+            is_default,
+        });
+    }
+    distros
+}
+
 /// 在后台线程里探测 WSL，避免打开连接窗口时界面卡住。
-pub fn detect_wsl_async() -> mpsc::Receiver<Result<Vec<WslDistro>, String>> {
+///
+/// 返回的是带分类的错误，界面据此决定提示措辞：
+/// 「没装 WSL」和「wsl.exe 被拦截」需要用户做的事完全不同。
+pub fn detect_wsl_async() -> mpsc::Receiver<Result<Vec<WslDistro>, WslProbeError>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         // 探测过程中即使出现 panic，也把错误送回界面，而不是让线程静默消失。
-        let result = std::panic::catch_unwind(detect_wsl)
-            .unwrap_or_else(|_| Err("检测 WSL 发行版时发生内部错误".to_string()));
+        let result = std::panic::catch_unwind(detect_wsl_classified).unwrap_or_else(|_| {
+            Err(WslProbeError::Failed(
+                "检测 WSL 发行版时发生内部错误".to_string(),
+            ))
+        });
+        // 保留分类本身，让界面能分别取标题和正文；压成字符串会丢掉这个信息。
         let _ = tx.send(result);
     });
     rx
@@ -1087,5 +1249,89 @@ mod tests {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
         assert_eq!(decode_wsl(&bytes), s);
+    }
+
+    // ===================== WSL 列表解析 =====================
+
+    #[test]
+    fn parse_wsl_listing_handles_default_marker() {
+        // `wsl -l -v` 用 `*` 前缀标记默认发行版，解析时必须剥掉，
+        // 否则发行版名会变成 "* Ubuntu"，后续 `wsl -d "* Ubuntu"` 直接失败。
+        let text = "  NAME            STATE           VERSION\n\
+                    * Ubuntu          Running         2\n\
+                      Debian          Stopped         2\n";
+        let distros = parse_wsl_listing(text);
+        assert_eq!(distros.len(), 2);
+        assert_eq!(distros[0].name, "Ubuntu");
+        assert!(distros[0].is_default);
+        assert_eq!(distros[0].state, "Running");
+        assert_eq!(distros[0].version, "2");
+        assert_eq!(distros[1].name, "Debian");
+        assert!(!distros[1].is_default);
+    }
+
+    #[test]
+    fn parse_wsl_listing_skips_localized_header() {
+        // 中文系统下表头是「名称 状态 版本」，英文是 NAME STATE VERSION。
+        // 两种情况都不能被当成发行版塞进列表。
+        let english = "  NAME      STATE     VERSION\n  Ubuntu    Running   2\n";
+        assert_eq!(parse_wsl_listing(english).len(), 1);
+
+        let chinese = "  名称      状态      版本\n  Ubuntu    正在运行   2\n";
+        let distros = parse_wsl_listing(chinese);
+        assert_eq!(distros.len(), 1);
+        assert_eq!(distros[0].name, "Ubuntu");
+    }
+
+    #[test]
+    fn parse_wsl_listing_ignores_short_lines() {
+        // 只有一两列的行（空行、被截断的输出、残留的提示语）必须跳过，
+        // 否则会往下拉菜单里塞进一个名字是乱码的假发行版。
+        let text = "NAME STATE VERSION\n\
+                    \n\
+                    Ubuntu Running 2\n\
+                    孤零零一行\n\
+                    OnlyTwo Running\n";
+        let distros = parse_wsl_listing(text);
+        assert_eq!(distros.len(), 1);
+        assert_eq!(distros[0].name, "Ubuntu");
+    }
+
+    #[test]
+    fn wsl_probe_error_messages_are_actionable() {
+        // 这三条提示是用户排查的唯一线索，必须说清「谁出错了」和「该做什么」。
+        let not_installed = WslProbeError::NotInstalled;
+        assert!(
+            not_installed.message().contains("wsl.exe"),
+            "未安装的提示要点出 wsl.exe"
+        );
+        assert!(
+            not_installed.message().contains("Windows 功能"),
+            "未安装的提示要告诉用户去哪里开启"
+        );
+
+        let blocked = WslProbeError::Blocked(
+            "无法启动 wsl.exe：拒绝访问（错误码 5）".to_string(),
+        );
+        assert!(
+            blocked.message().contains("安全软件"),
+            "被拦截的提示要指向安全软件/策略"
+        );
+        assert!(
+            blocked.message().contains("wsl.exe"),
+            "被拦截的提示要保留程序名"
+        );
+
+        // 三种分类的标题必须互不相同，界面上才能一眼区分。
+        let titles = [
+            not_installed.title(),
+            blocked.title(),
+            WslProbeError::Failed("x".into()).title(),
+        ];
+        for (i, a) in titles.iter().enumerate() {
+            for b in &titles[i + 1..] {
+                assert_ne!(a, b, "标题重复：{a} vs {b}");
+            }
+        }
     }
 }
