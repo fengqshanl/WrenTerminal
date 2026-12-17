@@ -764,6 +764,7 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                     short.clone()
                                 };
 
+                                let mut label_resp: Option<egui::Response> = None;
                                 let frame_resp = egui::Frame::NONE
                                     .fill(if active { card_hover_color() } else { Color32::TRANSPARENT })
                                     .corner_radius(CornerRadius::same(6))
@@ -828,6 +829,13 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                                     // 双击标签直接进入重命名，比「重连」更常用。
                                                     rename_at = Some(i);
                                                 }
+                                                // 右键菜单必须挂在这个文字按钮上，不能挂外框。
+                                                // `context_menu()` 内部会对传入的 response
+                                                // 执行 `interact(Sense::click())`，把覆盖整块
+                                                // 标签的外框注册成可点击控件；它和这里的按钮
+                                                // 矩形完全重叠、又后注册，命中测试会优先取它，
+                                                // 结果标签点不动、× 也点不动。
+                                                label_resp = Some(label);
                                                 let close_btn = ui.add(
                                                     egui::Button::new(
                                                         RichText::new("×").size(12.0).color(dim_color()),
@@ -842,59 +850,64 @@ pub fn tab_bar(app: &mut WrenApp, ctx: &egui::Context) {
                                     });
 
                                 if !renaming_this {
-                                    frame_resp.response.context_menu(|ui| {
-                                        if ui.button("重命名 (F2)").clicked() {
-                                            rename_at = Some(i);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("复制为新标签").clicked() {
-                                            duplicate = Some(i);
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if app.is_split_target(i) {
-                                            if ui.button("取消分屏").clicked() {
-                                                unsplit = true;
+                                    // 菜单挂在文字按钮上（见上文 label_resp 处的说明）。
+                                    // 拿不到 label_resp 只可能出现在重命名分支，那里已被
+                                    // renaming_this 排除，这里用 if let 兜底而不用 unwrap。
+                                    if let Some(label_resp) = label_resp {
+                                        label_resp.context_menu(|ui| {
+                                            if ui.button("重命名 (F2)").clicked() {
+                                                rename_at = Some(i);
                                                 ui.close_menu();
                                             }
-                                        } else if ui
-                                            .add_enabled(
-                                                count > 1,
-                                                egui::Button::new("在右侧分屏"),
-                                            )
-                                            .clicked()
-                                        {
-                                            split_at = Some(i);
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui
-                                            .add_enabled(i > 0, egui::Button::new("左移"))
-                                            .clicked()
-                                        {
-                                            move_from_to = Some((i, i - 1));
-                                            ui.close_menu();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                i + 1 < count,
-                                                egui::Button::new("右移"),
-                                            )
-                                            .clicked()
-                                        {
-                                            move_from_to = Some((i, i + 1));
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui.button("关闭标签").clicked() {
-                                            close = Some(i);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("关闭其它标签").clicked() {
-                                            close = Some(usize::MAX - i);
-                                            ui.close_menu();
-                                        }
-                                    });
+                                            if ui.button("复制为新标签").clicked() {
+                                                duplicate = Some(i);
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if app.is_split_target(i) {
+                                                if ui.button("取消分屏").clicked() {
+                                                    unsplit = true;
+                                                    ui.close_menu();
+                                                }
+                                            } else if ui
+                                                .add_enabled(
+                                                    count > 1,
+                                                    egui::Button::new("在右侧分屏"),
+                                                )
+                                                .clicked()
+                                            {
+                                                split_at = Some(i);
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .add_enabled(i > 0, egui::Button::new("左移"))
+                                                .clicked()
+                                            {
+                                                move_from_to = Some((i, i - 1));
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    i + 1 < count,
+                                                    egui::Button::new("右移"),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_from_to = Some((i, i + 1));
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if ui.button("关闭标签").clicked() {
+                                                close = Some(i);
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("关闭其它标签").clicked() {
+                                                close = Some(usize::MAX - i);
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
                                 }
 
                                 frame_resp.response.on_hover_text(match term_title {
@@ -2535,5 +2548,151 @@ mod tests {
         assert!((p.left.height() - full.height()).abs() < 0.01);
         assert!((p.right.height() - full.height()).abs() < 0.01);
         assert!((p.splitter.height() - full.height()).abs() < 0.01);
+    }
+
+    // ---- 标签栏点击回归测试 ----
+    //
+    // 0.4.4 之前，标签右键菜单挂在 `Frame` 的外框 response 上。`context_menu()`
+    // 内部会对该 response 执行 `interact(Sense::click())`，于是覆盖整块标签
+    // （含文字与 × 按钮）的外框也成了可点击控件。它和内部按钮矩形完全重叠、
+    // 又更晚注册，命中测试优先取它，结果标签点不动、× 也点不动。
+    //
+    // 下面两个测试把这个机制钉住：菜单挂外框时必须复现「点不动」，
+    // 挂到文字按钮上时必须能点动。以后谁再改回外框，测试会立刻失败。
+
+    /// 模拟一次真实点击（按下 + 抬起），返回目标是否被判定为 clicked。
+    ///
+    /// `menu_on` 指定右键菜单挂在哪：0 = 外框（错误做法），1 = 文字按钮（正确做法）。
+    /// 返回 (标签是否被点击, 关闭按钮是否被点击)。
+    fn click_tab_with_menu(menu_on: u8, target: egui::Pos2, measure_close: bool) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut tab_hit = false;
+        let mut close_hit = false;
+
+        for frame in 0..4 {
+            input.events = match frame {
+                0 => vec![],
+                1 => vec![
+                    egui::Event::PointerMoved(target),
+                    egui::Event::PointerButton {
+                        pos: target,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                2 => vec![egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
+                _ => vec![],
+            };
+
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut label_resp: Option<egui::Response> = None;
+                    let frame_resp = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("●");
+                                let label = ui.add(
+                                    egui::Button::new("Zhe").frame(false),
+                                );
+                                if label.clicked() {
+                                    tab_hit = true;
+                                }
+                                if measure_close {
+                                    let x = ui.add(
+                                        egui::Button::new("×").frame(false),
+                                    );
+                                    if x.clicked() {
+                                        close_hit = true;
+                                    }
+                                }
+                                label_resp = Some(label);
+                            });
+                        });
+
+                    if menu_on == 0 {
+                        // 错误做法：挂外框。
+                        frame_resp.response.context_menu(|ui| {
+                            let _ = ui.button("重命名");
+                        });
+                    } else if let Some(l) = label_resp {
+                        // 正确做法：挂文字按钮。
+                        l.context_menu(|ui| {
+                            let _ = ui.button("重命名");
+                        });
+                    }
+                });
+            });
+        }
+
+        (tab_hit, close_hit)
+    }
+
+    /// 量出标签文字与 × 按钮的中心坐标。
+    fn tab_widget_positions() -> (egui::Pos2, egui::Pos2) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut label_pos = Pos2::ZERO;
+        let mut close_pos = Pos2::ZERO;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("●");
+                            let l = ui.add(egui::Button::new("Zhe").frame(false));
+                            label_pos = l.rect.center();
+                            let x = ui.add(egui::Button::new("×").frame(false));
+                            close_pos = x.rect.center();
+                        });
+                    });
+            });
+        });
+        (label_pos, close_pos)
+    }
+
+    #[test]
+    fn context_menu_on_frame_swallows_tab_click() {
+        // 钉住 bug 的成因：菜单挂外框时，标签文字点不动。
+        // 这个断言看起来是「在验证 bug」，其实是把这个 egui 行为记下来：
+        // 一旦 egui 升级后行为变了，这里会失败，提醒我们重新评估外框挂法。
+        let (label_pos, _) = tab_widget_positions();
+        let (tab_hit, _) = click_tab_with_menu(0, label_pos, false);
+        assert!(
+            !tab_hit,
+            "菜单挂外框时点击会被吞——若这里开始为 true，说明 egui 行为已变"
+        );
+    }
+
+    #[test]
+    fn context_menu_on_label_keeps_tab_clickable() {
+        // 正确的挂法：菜单挂文字按钮，标签能点、× 也能点。
+        let (label_pos, close_pos) = tab_widget_positions();
+        let (tab_hit, _) = click_tab_with_menu(1, label_pos, true);
+        assert!(tab_hit, "菜单挂在文字按钮上时，标签必须能点动");
+
+        let (_, close_hit) = click_tab_with_menu(1, close_pos, true);
+        assert!(close_hit, "关闭按钮必须能点动");
     }
 }

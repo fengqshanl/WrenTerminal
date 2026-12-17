@@ -12,6 +12,31 @@
 
 ---
 
+## 0.4.5 更新
+
+**修一个让标签栏整体失效的 bug。**
+
+0.4.4 及之前，标签的右键菜单挂在外层 `Frame` 的 response 上：
+
+```rust
+frame_resp.response.context_menu(|ui| { ... });
+```
+
+egui 的 `context_menu()` 内部会对传入的 response 执行 `interact(Sense::click())`，把覆盖**整块标签（含文字与 × 按钮）**的外框也注册成一个可点击控件。它和内部按钮的矩形完全重叠、又更晚注册，命中测试会优先取它，于是：
+
+- 点击标签文字 → 无反应，切不了标签
+- 点击 × → 无反应，关不掉标签
+
+修复是把菜单改挂到文字按钮的 response 上，让点击与右键由同一个控件处理，不再有竞争。
+
+> 0.4.1 曾声称修过「标签点不动」，但那次动的是重命名输入框抢焦点的问题，与这个 bug 无关。本版是真正的修复。
+
+新增 2 个回归测试把这个机制钉住：`context_menu_on_frame_swallows_tab_click`（挂外框时点击必须被吞，钉住 egui 行为）与 `context_menu_on_label_keeps_tab_clickable`（挂文字按钮时标签与 × 都能点）。
+
+测试 155 → 157 passed。
+
+---
+
 ## 0.4.4 更新
 
 本版不新增功能，只把 WSL 探测失败时的报错改到能用来排查问题。此前无论什么原因失败，界面都只显示一句「无法读取 WSL 发行版 / 无法启动命令：拒绝访问。(os error 5)」——用户既不知道是哪个程序被拦，也不知道该去查什么。
@@ -168,7 +193,7 @@ echo "ls -la" | .\target\release\wren.exe --batch
  \ \_/ / | |_) | |_____| | | \ |
   \___/  |____/          |_|  \_
 
- Wren v0.4.4  — A lightweight Linux-style shell for Windows
+ Wren v0.4.5  — A lightweight Linux-style shell for Windows
  欢迎, zhangzhe ! 输入 help 查看可用命令，exit 退出。
  提示: 支持管道 | · 重定向 > >> < · 变量 $VAR · 历史 ↑/↓ · 补全 Tab
 
