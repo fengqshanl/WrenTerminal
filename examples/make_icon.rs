@@ -1,7 +1,13 @@
 //! 生成 Wren 的应用图标（`installer/staging/wren.ico`）。
 //!
-//! 设计：圆角方形底 + 紫青渐变 + 玻璃高光，中间是白色终端提示符 `>_`，
-//! 右上角一枚状态圆点。所有尺寸都从同一份矢量描述超采样渲染，保证小尺寸也清晰。
+//! 设计：圆角方形墨黑底 + 单一薄荷色提示符 chevron。
+//!
+//! 早期版本是「紫→青跨色相渐变 + 白 chevron + 状态点 + 薄荷横杠」，
+//! 四个元素互相争重心，且白色 chevron 线宽 0.085 在 16px 下会糊成白块。
+//! 现在只留一个视觉元素：任务栏图标真实尺寸约 16px，单元素是唯一不糊的选择。
+//! 配色与 Wren 界面主体色一致（深墨底 + 薄荷强调色）。
+//!
+//! 所有尺寸都从同一份矢量描述超采样渲染，保证小尺寸也清晰。
 //!
 //! 用法：
 //! ```text
@@ -15,15 +21,22 @@ use std::path::{Path, PathBuf};
 struct Design;
 
 impl Design {
-    const RADIUS: f32 = 0.235;
-    const VIOLET: [f32; 3] = [99.0, 74.0, 255.0];
-    const CYAN: [f32; 3] = [0.0, 214.0, 190.0];
-    const MINT: [f32; 3] = [168.0, 255.0, 232.0];
-    const PEN_W: f32 = 0.085;
-    /// 提示符折线，单位相对坐标。
-    const CHEVRON: [(f32, f32); 3] = [(0.305, 0.315), (0.505, 0.500), (0.305, 0.685)];
-    const UNDERLINE: (f32, f32, f32, f32) = (0.585, 0.6425, 0.200, 0.085);
-    const DOT: (f32, f32, f32) = (0.812, 0.297, 0.052);
+    /// 圆角半径。0.225 比旧版 0.235 略方一点，更贴近 Windows 11 的图标网格。
+    const RADIUS: f32 = 0.225;
+    /// 背景顶部色（墨蓝黑）。实际取色时在 TOP / BOTTOM 之间按 y 插值。
+    const BG_TOP: [f32; 3] = [28.0, 36.0, 48.0];
+    /// 背景底部色，比顶部更暗，形成极轻的纵向层次，避免纯色平板感。
+    const BG_BOTTOM: [f32; 3] = [18.0, 23.0, 31.0];
+    /// 强调色（薄荷绿）。与终端默认主题的 green 同族。
+    const ACCENT: [f32; 3] = [91.0, 232.0, 176.0];
+    /// 描边暗色，用于内侧一圈收边，保证浅色任务栏上轮廓不飘。
+    const EDGE: [f32; 3] = [0.0, 0.0, 0.0];
+    /// chevron 线宽（笔画直径）。旧版 0.085 偏粗，收到 0.062 后小尺寸更锐利。
+    const PEN_W: f32 = 0.062;
+    /// 内侧收边的宽度占比。
+    const EDGE_W: f32 = 0.014;
+    /// 提示符折线，单位相对坐标。相比旧版整体右移并收小，留出更多呼吸空间。
+    const CHEVRON: [(f32, f32); 3] = [(0.335, 0.325), (0.525, 0.500), (0.335, 0.675)];
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -70,16 +83,9 @@ fn point_segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) 
     (dx * dx + dy * dy).sqrt()
 }
 
-fn capsule_distance(x: f32, y: f32, cx: f32, cy: f32, half_w: f32, half_h: f32) -> f32 {
-    // 真正的胶囊：距离水平线段半长为 (w - h)/2，再减去半径 h/2。
-    let r = half_h;
-    point_segment_distance(x, y, cx - (half_w - r), cy, cx + (half_w - r), cy) - r
-}
-
 /// 计算单个采样点的颜色（RGBA，0..1）。
 fn sample(x: f32, y: f32, size: f32) -> [f32; 4] {
     let s = size;
-    let nx = x / s;
     let ny = y / s;
 
     let sdf = rounded_rect_sdf(x, y, s, Design::RADIUS * s);
@@ -87,22 +93,17 @@ fn sample(x: f32, y: f32, size: f32) -> [f32; 4] {
         return [0.0, 0.0, 0.0, 0.0];
     }
 
-    // 背景：左上紫 -> 右下青
-    let t = ((nx + ny) / 2.0).clamp(0.0, 1.0);
-    let mut rgb = mix(Design::VIOLET, Design::CYAN, t);
+    // 背景：自上而下的极轻提亮，只有一个色相，不做跨色相渐变。
+    let mut rgb = mix(Design::BG_BOTTOM, Design::BG_TOP, 1.0 - ny);
 
-    // 顶部玻璃高光
-    let gloss = 0.16 * (1.0 - smoothstep(0.0, 0.62, ny));
-    rgb = mix(rgb, [255.0, 255.0, 255.0], gloss);
-
-    // 内侧描边，保证浅色背景下也有轮廓
-    let edge_band = 0.012 * s;
+    // 内侧收边：贴边 1.4% 的一圈压暗，保证浅色任务栏上轮廓清晰。
+    let edge_band = Design::EDGE_W * s;
     if sdf > -edge_band {
         let k = smoothstep(0.0, 1.0, (-sdf / edge_band).clamp(0.0, 1.0));
-        rgb = mix(rgb, [6.0, 8.0, 24.0], 0.20 * k);
+        rgb = mix(rgb, Design::EDGE, 0.32 * k);
     }
 
-    // 提示符折线
+    // 提示符折线，唯一的前景元素。
     let pen = Design::PEN_W * s / 2.0;
     let mut chevron = f32::MAX;
     for pair in Design::CHEVRON.windows(2) {
@@ -111,30 +112,7 @@ fn sample(x: f32, y: f32, size: f32) -> [f32; 4] {
         chevron = chevron.min(point_segment_distance(x, y, ax, ay, bx, by));
     }
     if chevron <= pen {
-        rgb = [255.0, 255.0, 255.0];
-    }
-
-    // 光标下划线
-    let (ux, uy, uw, uh) = Design::UNDERLINE;
-    let cap = capsule_distance(
-        x,
-        y,
-        (ux + uw / 2.0) * s,
-        (uy + uh / 2.0) * s,
-        (uw / 2.0) * s,
-        (uh / 2.0) * s,
-    );
-    if cap <= 0.0 {
-        rgb = Design::MINT;
-    }
-
-    // 右上角状态点（小尺寸省略，避免糊成一团）
-    if s >= 24.0 {
-        let (dx, dy, dr) = Design::DOT;
-        let dist = ((x - dx * s).powi(2) + (y - dy * s).powi(2)).sqrt();
-        if dist <= dr * s {
-            rgb = [255.0, 255.0, 255.0];
-        }
+        rgb = Design::ACCENT;
     }
 
     [rgb[0], rgb[1], rgb[2], 255.0]
